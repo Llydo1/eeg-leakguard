@@ -180,7 +180,7 @@ python experiments/run_biosignal_audit_demo.py --seed 42 --out experiments/sampl
 If you use `eeg-leakguard` in research or software, please cite it via [`CITATION.cff`](CITATION.cff):
 
 - **Concept DOI** (always resolves to the latest release): [`10.5281/zenodo.25790368`](https://doi.org/10.5281/zenodo.25790368)
-- **Superseded `v0.1.0` Version DOI**: [`10.5281/zenodo.25790369`](https://doi.org/10.5281/zenodo.25790369) (superseded by `v0.2.0`; cite the Concept DOI or the `v0.2.0` Zenodo Version DOI once minted)
+- **`v0.2.0` Version DOI**: [`10.5281/zenodo.25803135`](https://doi.org/10.5281/zenodo.25803135) (supersedes `v0.1.0`: `10.5281/zenodo.25790369`)
 
 ## License
 
