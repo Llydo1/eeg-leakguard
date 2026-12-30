@@ -1,5 +1,9 @@
 # eeg-leakguard
 
+[![CI](https://github.com/Llydo1/eeg-leakguard/actions/workflows/ci.yml/badge.svg)](https://github.com/Llydo1/eeg-leakguard/actions/workflows/ci.yml)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25790368.svg)](https://doi.org/10.5281/zenodo.25790368)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 Lightweight, framework-agnostic auditing for biosignal machine learning pipelines (EEG, ECG, and other subject/session-structured physiological time series).
 
 `eeg-leakguard` checks the four failure modes that most frequently inflate reported performance or hide deployment risk in biosignal ML:
@@ -18,14 +22,14 @@ Lightweight, framework-agnostic auditing for biosignal machine learning pipeline
 ## Installation
 
 ```bash
-# Core library + CLI (NumPy + SciPy only)
-pip install eeg-leakguard
+# Core library + CLI directly from GitHub release v0.1.0 (NumPy + SciPy only)
+pip install "git+https://github.com/Llydo1/eeg-leakguard.git@v0.1.0"
 
-# With optional framework adapters
-pip install "eeg-leakguard[sklearn]"
-pip install "eeg-leakguard[mne]"
-pip install "eeg-leakguard[torch]"
-pip install "eeg-leakguard[all]"
+# Or clone and install with optional framework adapters
+git clone https://github.com/Llydo1/eeg-leakguard.git
+cd eeg-leakguard
+pip install -e .
+pip install -e ".[sklearn]"   # or .[mne], .[torch], .[all]
 ```
 
 For local development from source:
