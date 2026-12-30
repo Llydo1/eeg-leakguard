@@ -1,0 +1,30 @@
+cff-version: 1.2.0
+message: "If you use eeg-leakguard in your research or software, please cite it using the metadata below."
+title: "eeg-leakguard: Lightweight, framework-agnostic leakage, subject-aware calibration, and OOD auditing for biosignal ML pipelines"
+version: 0.1.0
+date-released: "2026-12-30"
+license: MIT
+type: software
+authors:
+  - family-names: "Ngô"
+    given-names: "Trần Anh Quân"
+    affiliation: "FPT University Ho Chi Minh City"
+keywords:
+  - eeg
+  - ecg
+  - biosignal
+  - time-series
+  - data-leakage
+  - calibration
+  - out-of-distribution-detection
+  - machine-learning
+  - scientific-auditing
+abstract: >-
+  eeg-leakguard is a lightweight, framework-agnostic Python library and CLI
+  for automated auditing of biosignal machine learning pipelines (EEG, ECG,
+  and other subject/session-structured physiological time series). It detects
+  hierarchical subject/session/block and temporal-gap split leakage, sliding-
+  window interval overlap and near-duplicate epochs, pooled-versus-subject-
+  macro calibration divergence with validation-only temperature scaling, and
+  high-dimensional (p > n) train-only out-of-distribution detection using only
+  NumPy, SciPy, and the Python standard library.
