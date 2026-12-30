@@ -6,9 +6,22 @@
 
 Lightweight, framework-agnostic auditing for biosignal machine learning pipelines (EEG, ECG, and other subject/session-structured physiological time series). Core runtime depends strictly on **`numpy`**, **`scipy`**, and the Python standard library (`>=3.10`).
 
-![eeg-leakguard synthetic EEG audit overview: guard-band sensitivity, subject-level vs pooled calibration, and high-dimensional OOD comparison](docs/assets/audit_overview.png)
+![eeg-leakguard v0.2.0 real OpenNeuro EEG audits across 116 participants: split leakage rank inversion, pooled vs subject-macro ECE, and OOD detection](docs/assets/audit_overview.png)
 
-*Generated from [`experiments/sample_audit_report.json`](experiments/sample_audit_report.json) (`data_source = "SYNTHETIC_EEG_BENCHMARK_DEMO"`, seed `42`, `128 Hz` unaliased synthetic EEG; reproduce with the demo command below).*
+*Derived from real public `CC0` OpenNeuro EEG recordings (`data_source = "REAL_OPENNEURO:ds004504+ds003969+ds006110"`, `N = 116` participants, `54,277` kept 4 s epochs at `128 Hz`, `1–45 Hz`, CAR, 50% overlap) summarized in [`experiments/real_openneuro_audit_summary.json`](experiments/real_openneuro_audit_summary.json) and reproduced in [`openneuro-eeg-benchmark`](https://github.com/Llydo1/openneuro-eeg-benchmark).*
+
+## Real OpenNeuro EEG Validation Summary (`v0.2.0`)
+
+Audits executed across 3 fixed seeds `(42, 123, 2026)` with 5-fold splits:
+
+| Dataset (`CC0`, OpenNeuro) | Evaluated Check | Key Measured Result |
+| --- | --- | --- |
+| [`ds004504` v1.0.9](https://doi.org/10.18112/openneuro.ds004504.v1.0.9) (`N = 88`, 3-class AD/FTD/CN, `33,006` ep) | Split leakage & rank inversion (`random_epoch` `exit=2` vs `groupkfold_5` `exit=0`) | `CompactEEGNet` drops `0.922 → 0.501` (`-0.417` subject-cluster gap); `BandPowerLogReg` drops `0.846 → 0.547` (`-0.282`). Ranking flips completely (`EEGNet` `#1 → #3`, `BandPowerLogReg` `#4 → #1`). |
+| [`ds004504` v1.0.9](https://doi.org/10.18112/openneuro.ds004504.v1.0.9) (`N = 88` 3-class; `N = 65` AD vs CN) | Subject-aware calibration & global `T*` trade-off (`groupkfold_5`) | Pooled ECE hides per-subject miscalibration (`CompactEEGNet` 3-class: `0.142` pooled vs `0.298` macro, gap `0.156`). Val-only global `T*` worsens per-subject NLL for **`39.0%–51.7%`** (3-class) and **`52.4%–59.8%`** (AD vs CN) of subjects. |
+| [`ds003969` v1.0.0](https://doi.org/10.18112/openneuro.ds003969.v1.0.0) (`N = 16`, meditation vs thinking, `8,906` ep) | Cross-subject & within-subject temporal leakage | `random_epoch` (`exit=2`, `2,795` fold-0 overlaps) inflates `CompactEEGNet` to `0.907`; `groupkfold_5` (`exit=0`) drops all 4 models to chance (`0.495–0.519`). Naive full-recording filtering triggers `31` overlap violations (`exit=2`). |
+| [`ds006110` v1.2.2](https://doi.org/10.18112/openneuro.ds006110.v1.2.2) (`N = 12`, `12,365` ep) + cross-dataset | Real-EEG OOD detection (log-bandpower, 15 seed-folds, `higher_is_ood`) | Mahalanobis (Ledoit-Wolf) detects eyes-open video (**`0.892`**), post-psilocybin `ses-02` rest (**`0.803`** vs `0.674` raw L2 / `0.429` unit-norm kNN), and cross-dataset `ds004504 → ds003969` (**`0.861`**), while same-hardware clinical FTD remains near chance (**`0.559`**). |
+
+Full per-model metrics, subject-cluster bootstrap 95% CIs, AUPRC, `FPR@95TPR`, shrinkage coefficients, and source artifact SHA-256 digests are recorded in [`experiments/real_openneuro_audit_summary.json`](experiments/real_openneuro_audit_summary.json).
 
 ## Why `eeg-leakguard`?
 
@@ -40,10 +53,10 @@ flowchart LR
 ## Installation
 
 ```bash
-# Core library + CLI from release v0.1.0 (NumPy + SciPy only)
-pip install "git+https://github.com/Llydo1/eeg-leakguard.git@v0.1.0"
+# Core library + CLI from release v0.2.0 (NumPy + SciPy only)
+pip install "git+https://github.com/Llydo1/eeg-leakguard.git@v0.2.0"
 
-# Or install latest main (includes pre-v0.2.0 hardening fixes)
+# Or install latest main
 pip install "git+https://github.com/Llydo1/eeg-leakguard.git@main"
 
 # Or clone locally with optional lazy-imported framework adapters
@@ -71,6 +84,15 @@ y_val = rng.integers(0, 3, 100)
 test_logits = np.eye(3)[y_test] * 2.0 + rng.normal(0.0, 2.0, (200, 3))
 val_logits = np.eye(3)[y_val] * 2.0 + rng.normal(0.0, 2.0, (100, 3))
 
+# Correlated p > n embeddings (p=64, n_train=40) with covariance-violating OOD shift
+idx = np.arange(64)
+cov_id = 0.85 ** np.abs(idx[:, None] - idx[None, :])
+chol_id = np.linalg.cholesky(cov_id)
+X_train = rng.normal(size=(40, 64)) @ chol_id.T
+X_id_test = rng.normal(size=(30, 64)) @ chol_id.T
+cov_ood = (-0.65) ** np.abs(idx[:, None] - idx[None, :])
+X_ood_test = rng.normal(size=(30, 64)) @ np.linalg.cholesky(cov_ood).T
+
 sp = lg.audit_splits(splits=splits, subjects=subjects, timestamps=starts, min_temporal_gap=5.0)
 ov = lg.audit_overlap(splits=splits, starts=starts, ends=ends, groups=subjects, guard_band=2.0)
 cal = lg.audit_calibration(
@@ -83,9 +105,9 @@ cal = lg.audit_calibration(
 )
 ood = lg.audit_ood(
     method="mahalanobis",
-    X_train=rng.normal(0.0, 1.0, (40, 64)),
-    X_id_test=rng.normal(0.0, 1.0, (30, 64)),
-    X_ood_test=rng.normal(0.8, 1.5, (30, 64)),
+    X_train=X_train,
+    X_id_test=X_id_test,
+    X_ood_test=X_ood_test,
     covariance_method="ledoit_wolf",
 )
 report = lg.AuditReport(splits=sp, overlap=ov, calibration=cal, ood=ood).finalize()
@@ -103,12 +125,13 @@ status=fail exit_code=2
 subject_overlaps={'train__test': ['sub-00']}
 interval_overlaps=3 guard_violations=1
 pooled_ece=0.202 macro_ece=0.287 T*=2.044
-ood_auroc=1.000 fpr95=0.000 shrink=0.975
+ood_auroc=0.999 fpr95=0.000 shrink=0.230
 ```
 
-Run the full reproducible synthetic EEG demo (and inspect its summary table):
+Regenerate the real-EEG overview figure directly from the committed summary JSON, or run the offline synthetic API smoke demo (`TOY_API_DEMO`):
 
 ```bash
+python experiments/plot_real_openneuro_overview.py
 python experiments/run_biosignal_audit_demo.py --seed 42 --out experiments/sample_audit_report.json --summary-out experiments/sample_audit_summary.md
 ```
 
@@ -135,28 +158,29 @@ python experiments/run_biosignal_audit_demo.py --seed 42 --out experiments/sampl
 | `3` | `QUALITY_THRESHOLD_FAILED` | Calibration or OOD quality threshold failed (no leakage detected) |
 | `4` | `INPUT_VALIDATION_ERROR` | Invalid input files, shapes, dtypes, or configuration |
 
-## Current Limitations & Scope
+## Scope & Limitations
 
-- `v0.1.0` audits **exported** splits, window intervals/features, predictions/logits, and embeddings. It does **not** yet intercept in-pipeline preprocessing fit steps (e.g., ICA, CSP, z-score scalers, or artifact rejection fitted before splitting).
-- Included benchmark figures and reports use deterministic synthetic EEG data (`SYNTHETIC_EEG_BENCHMARK_DEMO`); empirical validation on public `CC0` OpenNeuro datasets (`ds003969`, `ds004504`) is planned for `v0.2.0`.
+- `eeg-leakguard` audits **exported** splits, window intervals/features, predictions/logits, and embeddings. It does not intercept in-pipeline preprocessing fit steps (e.g., ICA, CSP, scalers, or artifact rejection fitted before splitting).
+- Raw OpenNeuro EEG binaries are not bundled; see [`openneuro-eeg-benchmark`](https://github.com/Llydo1/openneuro-eeg-benchmark) for end-to-end preprocessing and model-training reproduction scripts.
+- `experiments/run_biosignal_audit_demo.py` is a lightweight offline synthetic API smoke demo (`TOY_API_DEMO`), separate from the real OpenNeuro validation in [`experiments/real_openneuro_audit_summary.json`](experiments/real_openneuro_audit_summary.json).
 
 ## Documentation Map
 
 - [Documentation Index](docs/README.md) — role-based entry point
 - [Quickstart Guide](docs/quickstart.md) — Python API, CLI `audit-all`, and lazy adapters (`sklearn`, `MNE-Python`, `PyTorch`)
-- [Reproducible Demo (`experiments/`)](experiments/README.md) — setup, real stdout snippet, and measured results
-- [Sample Audit Summary](experiments/sample_audit_summary.md) — compact summary of [`sample_audit_report.json`](experiments/sample_audit_report.json)
+- [Real-EEG Audit Summary](experiments/real_openneuro_audit_summary.json) — derived 116-participant OpenNeuro validation metrics and SHA-256 digests
+- [Experiments & Demo (`experiments/`)](experiments/README.md) — figure regeneration and offline synthetic API smoke demo
 - [API & Mathematical Specification](docs/API_SPEC.md) — formulas, signatures, CLI formats, and edge-case policy
-- [References](docs/REFERENCES.md) — verified bibliographic citations and public dataset DOIs
-- [AI Usage Disclosure](docs/ai_disclosure.md) — transparent AI assistance and human verification record
+- [References](docs/REFERENCES.md) — verified bibliographic citations and versioned OpenNeuro dataset DOIs
+- [AI Usage Disclosure](docs/ai_disclosure.md) — AI assistance and human verification record
 - [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) · [Citation (`CITATION.cff`)](CITATION.cff)
 
 ## Citation
 
 If you use `eeg-leakguard` in research or software, please cite it via [`CITATION.cff`](CITATION.cff):
 
-- **Concept DOI** (always resolves to the latest version): [`10.5281/zenodo.25790368`](https://doi.org/10.5281/zenodo.25790368)
-- **`v0.1.0` Version DOI** (this exact release): [`10.5281/zenodo.25790369`](https://doi.org/10.5281/zenodo.25790369)
+- **Concept DOI** (always resolves to the latest release): [`10.5281/zenodo.25790368`](https://doi.org/10.5281/zenodo.25790368)
+- **Superseded `v0.1.0` Version DOI**: [`10.5281/zenodo.25790369`](https://doi.org/10.5281/zenodo.25790369) (superseded by `v0.2.0`; cite the Concept DOI or the `v0.2.0` Zenodo Version DOI once minted)
 
 ## License
 

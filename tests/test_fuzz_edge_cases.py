@@ -33,6 +33,7 @@ from eeg_leakguard.overlap import (
     audit_window_overlap,
 )
 from eeg_leakguard.schema import (
+    PACKAGE_VERSION,
     AuditReport,
     AuditStatus,
     CalibrationAuditResult,
@@ -435,7 +436,7 @@ def test_schema_edge_branches(tmp_path: Path) -> None:
         AuditReport.from_dict(
             {
                 "schema_version": "1.0.0",
-                "package_version": "0.1.0",
+                "package_version": PACKAGE_VERSION,
                 "timestamp_utc": "2026-01-01T00:00:00Z",
                 "status": "pass",
                 "exit_code": 0,

@@ -517,7 +517,7 @@ def test_cli_tsv_strict_bool_argparse_exit4_formats_and_main(
 
 
 # ---------------------------------------------------------------------------
-# 7. Pre-v0.2.0 precision hardening regressions
+# 7. Precision and CLI summary regressions
 # ---------------------------------------------------------------------------
 
 

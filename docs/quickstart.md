@@ -8,7 +8,7 @@ Install directly from the GitHub release tag (PyPI publishing is not yet live):
 
 ```bash
 # Core library + CLI (NumPy + SciPy only)
-pip install "git+https://github.com/Llydo1/eeg-leakguard.git@v0.1.0"
+pip install "git+https://github.com/Llydo1/eeg-leakguard.git@v0.2.0"
 
 # Or clone and install with optional lazy-imported framework adapters
 git clone https://github.com/Llydo1/eeg-leakguard.git
@@ -116,7 +116,7 @@ report.write_json("audit_report.json")
 print("Status:", report.status.value, "Exit code:", int(report.exit_code))
 ```
 
-For a complete DSP-sound synthetic benchmark demonstrating all four failure modes end-to-end (including a real closed-form ridge classifier and 3-panel plot), see [`experiments/run_biosignal_audit_demo.py`](../experiments/run_biosignal_audit_demo.py) and [`experiments/README.md`](../experiments/README.md).
+For an offline synthetic API smoke demo (`TOY_API_DEMO`) exercising all four modules end-to-end, see [`experiments/run_biosignal_audit_demo.py`](../experiments/run_biosignal_audit_demo.py) and [`experiments/README.md`](../experiments/README.md). For real-data validation across 116 OpenNeuro `CC0` participants, see [`experiments/real_openneuro_audit_summary.json`](../experiments/real_openneuro_audit_summary.json) and [`openneuro-eeg-benchmark`](https://github.com/Llydo1/openneuro-eeg-benchmark).
 
 ## CLI `audit-all` CI Gate
 
@@ -194,10 +194,11 @@ logits_np, y_np = lg.from_torch_logits(logits_tensor, y_true=targets_tensor)
 
 ## Auditing Public OpenNeuro `CC0` Datasets
 
-Two public `CC0` EEG-BIDS datasets are supported as reference integration targets (never bundled in this repository; empirical benchmarks are planned for `v0.2.0`):
+Three public `CC0` EEG-BIDS datasets serve as the external validation suite (raw recordings are never bundled; derived audit summaries are stored in [`experiments/real_openneuro_audit_summary.json`](../experiments/real_openneuro_audit_summary.json)):
 
-1. **OpenNeuro `ds003969`** — *Meditation vs thinking task* (Delorme & Braboszcz, `doi:10.18112/openneuro.ds003969.v1.0.0`, `CC0`).
-2. **OpenNeuro `ds004504`** — *AD/FTD/Healthy resting-state EEG* (Miltiadous et al., DataCite-resolved `doi:10.18112/openneuro.ds004504.v1.0.8`, `CC0`; snapshot `1.0.9` is published on OpenNeuro).
+1. **OpenNeuro `ds004504`** — *AHEPA AD/FTD/Healthy resting-state EEG* (Miltiadous et al., `doi:10.18112/openneuro.ds004504.v1.0.9`, `CC0`, 88 subjects).
+2. **OpenNeuro `ds003969`** — *Meditation vs thinking task* (Delorme & Braboszcz, `doi:10.18112/openneuro.ds003969.v1.0.0`, `CC0`, 16 subjects).
+3. **OpenNeuro `ds006110`** — *PsiConnect* (Razi, `doi:10.18112/openneuro.ds006110.v1.2.2`, `CC0`, 12 EEG-only subjects).
 
 After downloading locally and exporting a lightweight metadata table (`split,subject,session,block,start,end,label`), run:
 

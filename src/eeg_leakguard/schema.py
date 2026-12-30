@@ -22,7 +22,7 @@ import numpy as np
 from numpy.typing import ArrayLike
 
 SCHEMA_VERSION: str = "1.0.0"
-PACKAGE_VERSION: str = "0.1.0"
+PACKAGE_VERSION: str = "0.2.0"
 
 _VALID_FINDING_CATEGORIES: frozenset[str] = frozenset(
     {"leakage", "quality", "validation", "runtime", "info"}

@@ -1,7 +1,7 @@
 # `eeg-leakguard` API & Mathematical Specification
 
 - **Schema Version**: `1.0.0`
-- **Package Version**: `0.1.0`
+- **Package Version**: `0.2.0`
 - **Core Runtime Dependencies**: `numpy>=1.23`, `scipy>=1.10`, Python `>=3.10` standard library only
 - **Optional Extras (strictly lazy-imported)**: `scikit-learn`, `mne`, `torch`
 
@@ -189,7 +189,7 @@ Let $S_{\text{ID}} = \{s_i^{\text{ID}}\}_{i=1}^{n_{\text{ID}}}$ and $S_{\text{OO
 | `eeg-leakguard audit-ood` | `--input` | **NPZ**: required `X_id_test`, `X_ood_test`; `X_train` (required for `mahalanobis`/`knn`), opt `y_train`. |
 | `eeg-leakguard audit-all` | `--config` or per-module flags | **JSON config** with optional sections `"splits"`, `"overlap"`, `"calibration"`, `"ood"`, plus `--strict`, `--format`, `--summary`, and `--out`. |
 
-All subcommands support `--strict` (promotes warnings to failures using the category precedence below), `--format {json,text,markdown}`, `--summary` (prints human-readable summary to stdout even when `--out` is set), and `--out <path>` (always writes UTF-8 RFC-8259 JSON; writes to stdout when omitted). Top-level `--version` prints `eeg-leakguard 0.1.0`.
+All subcommands support `--strict` (promotes warnings to failures using the category precedence below), `--format {json,text,markdown}`, `--summary` (prints human-readable summary to stdout even when `--out` is set), and `--out <path>` (always writes UTF-8 RFC-8259 JSON; writes to stdout when omitted). Top-level `--version` prints `eeg-leakguard 0.2.0`.
 
 ### 3.2 Exit Code Precedence Table
 
@@ -206,7 +206,7 @@ All subcommands support `--strict` (promotes warnings to failures using the cate
 ```json
 {
   "schema_version": "1.0.0",
-  "package_version": "0.1.0",
+  "package_version": "0.2.0",
   "timestamp_utc": "2026-01-15T12:00:00Z",
   "input_fingerprints": [
     {
