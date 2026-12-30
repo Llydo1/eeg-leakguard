@@ -27,9 +27,45 @@ _PROB_BOUND_TOL: float = 1e-6
 _PROB_SUM_TOL: float = 1e-3
 _ZERO_VAR_TRACE_EPS: float = 1e-12
 _LW_DELTA_EPS: float = 1e-15
-_KNN_TARGET_CHUNK_ELEMENTS: int = 4_000_000
+_KNN_TARGET_CHUNK_ELEMENTS: int = 2_000_000
 _MAX_EXACT_MATCH_ELEMENTS: int = 2_000_000
 _SCALE_DISPARITY_THRESHOLD: float = 1e3
+_FLOAT64_EPS: float = float(np.finfo(np.float64).eps)
+_GEMM_ERR_FACTOR: float = 64.0
+_GEMM_SAFE_MAG_RATIO: float = 1e100
+_GEMM_REFINE_REL_SQ_TOL: float = 1e-10
+
+
+def _safe_row_norms(diff: np.ndarray) -> np.ndarray:
+    """Compute row-wise Euclidean norms without overflow/underflow at extreme scales."""
+    max_abs = np.max(np.abs(diff), axis=1)
+    safe_max = np.where(max_abs > 0.0, max_abs, 1.0)
+    scaled = diff / safe_max[:, None]
+    return np.where(max_abs > 0.0, max_abs * np.linalg.norm(scaled, axis=1), 0.0)
+
+
+def _prepare_gemm_ref(
+    X_ref: np.ndarray,
+) -> tuple[np.ndarray, float, np.ndarray | None, np.ndarray | None]:
+    """Center and scale ``X_ref`` for cancellation-resistant GEMM L2 distances.
+
+    Returns ``(mu, scale, ref_scaled, ref_norm_sq)``. ``ref_scaled`` is ``None``
+    when centering overflows float64 (caller should fall back to ``cdist``);
+    ``scale == 0.0`` with non-``None`` ``ref_scaled`` indicates all reference
+    rows are identical to ``mu``.
+    """
+    mu = np.mean(X_ref, axis=0)
+    if not np.all(np.isfinite(mu)):
+        return mu, 0.0, None, None
+    ref_c = X_ref - mu
+    if not np.all(np.isfinite(ref_c)):
+        return mu, 0.0, None, None
+    scale = float(np.max(np.abs(ref_c)))
+    if scale == 0.0:
+        return mu, 0.0, np.empty((0, 0), dtype=np.float64), np.empty(0, dtype=np.float64)
+    ref_c /= scale
+    ref_norm_sq = np.sum(ref_c * ref_c, axis=1)
+    return mu, scale, ref_c, ref_norm_sq
 
 
 def _count_exact_1nn_matches(
@@ -39,6 +75,11 @@ def _count_exact_1nn_matches(
     tol: float = 1e-12,
 ) -> tuple[int, float] | None:
     """Count ID test rows matching a training row at 1-NN distance <= ``tol``.
+
+    Uses chunked mean-centered, scale-normalized BLAS GEMM with exact
+    ``np.linalg.norm`` verification on candidate pairs so exact-match distance
+    is exact to machine precision even at Volt-scale (``1e-6``) or large-offset
+    (``1e+6``) inputs.
 
     Returns ``None`` when ``n_train * n_id_test`` exceeds ``2_000_000`` to keep
     runtime and memory bounded on very large datasets.
@@ -60,11 +101,57 @@ def _count_exact_1nn_matches(
     if not math.isfinite(eff_tol):
         eff_tol = 0.0
 
+    mu, tr_scale, tr_s, tr_norm_sq = _prepare_gemm_ref(X_tr)
+    if tr_s is not None and tr_scale == 0.0:
+        dists = np.linalg.norm(X_id - mu, axis=1)
+        n_matches = int(np.sum(dists <= eff_tol))
+        return n_matches, float(n_matches) / float(n_id)
+
+    n_features = int(X_tr.shape[1])
+    eff_tol_s = (eff_tol / tr_scale) if (tr_s is not None and tr_scale > 0.0) else math.inf
+    eff_tol_sq_s = eff_tol_s * eff_tol_s if math.isfinite(eff_tol_s) else math.inf
+    use_gemm = tr_s is not None and tr_norm_sq is not None and math.isfinite(eff_tol_sq_s)
+    max_tr_norm_sq = float(np.max(tr_norm_sq)) if use_gemm else 0.0
+    err_coeff = _GEMM_ERR_FACTOR * float(n_features) * _FLOAT64_EPS
+
     chunk_size = max(1, min(n_id, max(64, _KNN_TARGET_CHUNK_ELEMENTS // n_train)))
     n_matches = 0
     for start in range(0, n_id, chunk_size):
         stop = min(start + chunk_size, n_id)
         block = X_id[start:stop]
+        if use_gemm:
+            assert tr_s is not None and tr_norm_sq is not None
+            b_c = block - mu
+            if (
+                np.all(np.isfinite(b_c))
+                and float(np.max(np.abs(b_c))) <= tr_scale * _GEMM_SAFE_MAG_RATIO
+            ):
+                b_c /= tr_scale
+                b_norm_sq = np.sum(b_c * b_c, axis=1)
+                sq_dists = b_c @ tr_s.T
+                sq_dists *= -2.0
+                sq_dists += tr_norm_sq
+                min_cols = np.argmin(sq_dists, axis=1)
+                exact_min = _safe_row_norms(block - X_tr[min_cols])
+                matched = exact_min <= eff_tol
+
+                # Verify any other candidate within the GEMM rounding-error bound
+                # in case floating-point noise swapped argmin away from an exact match.
+                row_idx = np.arange(block.shape[0])
+                row_min = sq_dists[row_idx, min_cols]
+                err_row = err_coeff * (b_norm_sq + max_tr_norm_sq)
+                row_upper = eff_tol_sq_s - b_norm_sq + err_row
+                suspect_rows = np.flatnonzero((~matched) & (row_min <= row_upper))
+                for r in suspect_rows:
+                    cols = np.flatnonzero(sq_dists[r] <= row_upper[r])
+                    if cols.size > 0 and np.any(
+                        _safe_row_norms(block[r] - X_tr[cols]) <= eff_tol
+                    ):
+                        matched[r] = True
+
+                n_matches += int(np.sum(matched))
+                continue
+
         dists = cdist(block, X_tr, metric="euclidean")
         min_dists = np.min(dists, axis=1)
         n_matches += int(np.sum(min_dists <= eff_tol))
@@ -947,23 +1034,109 @@ class KNNScorer:
             )
 
         do_normalize = self.normalize or (self.metric == "cosine")
-        queries, n_zero_query = _maybe_normalize_rows(X_arr, do_normalize=do_normalize)
+        if do_normalize:
+            queries, n_zero_query = _maybe_normalize_rows(X_arr, do_normalize=True)
+        else:
+            queries, n_zero_query = X_arr, 0
 
+        ref = self.reference_bank_
         n_query = queries.shape[0]
-        k_idx = self.k_effective_ - 1
+        n_features = self.feature_dim_
+        k_eff = self.k_effective_
+        k_idx = k_eff - 1
+        k_largest_idx = self.n_train_ - k_eff
         chunk_size = max(1, min(n_query, max(64, _KNN_TARGET_CHUNK_ELEMENTS // self.n_train_)))
         scores = np.empty(n_query, dtype=np.float64)
+
+        if self.metric == "cosine":
+            for start in range(0, n_query, chunk_size):
+                end = min(start + chunk_size, n_query)
+                dots = queries[start:end] @ ref.T
+                dots.partition(kth=k_largest_idx, axis=1)
+                scores[start:end] = np.clip(1.0 - dots[:, k_largest_idx], 0.0, 2.0)
+            return scores, n_zero_query
+
+        # Unit-norm fast path: when all train and query rows have unit norm (no zero-norm rows)
+        # and are not tightly clustered around a single direction, ||u - v||^2 = 2 - 2 u.v is
+        # strictly decreasing in u.v, avoiding full-matrix scaling/offset passes.
+        if do_normalize and self.train_zero_norm_count_ == 0 and n_zero_query == 0:
+            ref_mean = np.mean(ref, axis=0)
+            if float(np.sum(ref_mean * ref_mean)) < 0.5:
+                unit_err = _GEMM_ERR_FACTOR * float(n_features) * _FLOAT64_EPS * 2.0
+                for start in range(0, n_query, chunk_size):
+                    end = min(start + chunk_size, n_query)
+                    block = queries[start:end]
+                    dots = block @ ref.T
+                    dots.partition(kth=k_largest_idx, axis=1)
+                    kth_dot = dots[:, k_largest_idx]
+                    kth_sq = np.maximum(0.0, 2.0 - 2.0 * kth_dot)
+                    scores[start:end] = np.sqrt(kth_sq)
+
+                    suspect_rows = np.flatnonzero(
+                        unit_err > _GEMM_REFINE_REL_SQ_TOL * np.maximum(kth_sq, 1e-300)
+                    )
+                    for r in suspect_rows:
+                        row_dots = block[r] @ ref.T
+                        cols = np.flatnonzero(row_dots >= kth_dot[r] - 2.0 * unit_err)
+                        if cols.size >= k_eff:
+                            exact_d = _safe_row_norms(block[r] - ref[cols])
+                        else:
+                            exact_d = cdist(block[r : r + 1], ref, metric="euclidean")[0]
+                        exact_d.partition(kth=k_idx)
+                        scores[start + r] = exact_d[k_idx]
+                return scores, n_zero_query
+
+        # General Euclidean path: mean-center and scale-normalize ref before BLAS GEMM,
+        # then verify any candidate rows in the floating-point cancellation regime using
+        # exact unshifted Euclidean norms on candidate columns.
+        mu, tr_scale, tr_s, tr_norm_sq = _prepare_gemm_ref(ref)
+        if tr_s is not None and tr_scale == 0.0:
+            dists = np.linalg.norm(queries - mu, axis=1)
+            scores[:] = np.maximum(0.0, dists)
+            return scores, n_zero_query
+
+        use_gemm = tr_s is not None and tr_norm_sq is not None
+        max_tr_norm_sq = float(np.max(tr_norm_sq)) if use_gemm else 0.0
+        err_coeff = _GEMM_ERR_FACTOR * float(n_features) * _FLOAT64_EPS
 
         for start in range(0, n_query, chunk_size):
             end = min(start + chunk_size, n_query)
             block = queries[start:end]
-            if self.metric == "cosine":
-                dots = block @ self.reference_bank_.T
-                dists = np.clip(1.0 - dots, 0.0, 2.0)
-            else:
-                dists = cdist(block, self.reference_bank_, metric="euclidean")
-            kth = np.partition(dists, kth=k_idx, axis=1)[:, k_idx]
-            scores[start:end] = np.maximum(0.0, kth)
+            if use_gemm:
+                assert tr_s is not None and tr_norm_sq is not None
+                b_c = block - mu
+                if (
+                    np.all(np.isfinite(b_c))
+                    and float(np.max(np.abs(b_c))) <= tr_scale * _GEMM_SAFE_MAG_RATIO
+                ):
+                    b_c /= tr_scale
+                    b_norm_sq = np.sum(b_c * b_c, axis=1)
+                    sq_dists = b_c @ tr_s.T
+                    sq_dists *= -2.0
+                    sq_dists += tr_norm_sq
+                    sq_dists.partition(kth=k_idx, axis=1)
+                    kth_sq_part = sq_dists[:, k_idx]
+                    kth_sq_s = np.maximum(0.0, b_norm_sq + kth_sq_part)
+                    scores[start:end] = tr_scale * np.sqrt(kth_sq_s)
+
+                    err_row = err_coeff * (b_norm_sq + max_tr_norm_sq)
+                    suspect_rows = np.flatnonzero(
+                        err_row > _GEMM_REFINE_REL_SQ_TOL * np.maximum(kth_sq_s, 1e-300)
+                    )
+                    for r in suspect_rows:
+                        row_diff_sq = tr_norm_sq - 2.0 * (b_c[r] @ tr_s.T)
+                        cols = np.flatnonzero(row_diff_sq <= kth_sq_part[r] + 2.0 * err_row[r])
+                        if cols.size >= k_eff:
+                            exact_d = _safe_row_norms(block[r] - ref[cols])
+                        else:
+                            exact_d = cdist(block[r : r + 1], ref, metric="euclidean")[0]
+                        exact_d.partition(kth=k_idx)
+                        scores[start + r] = exact_d[k_idx]
+                    continue
+
+            dists = cdist(block, ref, metric="euclidean")
+            dists.partition(kth=k_idx, axis=1)
+            scores[start:end] = np.maximum(0.0, dists[:, k_idx])
 
         return scores, n_zero_query
 

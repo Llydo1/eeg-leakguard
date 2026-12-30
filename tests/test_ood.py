@@ -5,15 +5,19 @@ from __future__ import annotations
 import math
 import subprocess
 import sys
+import time
 
 import numpy as np
 import pytest
+from scipy.spatial.distance import cdist
 
+import eeg_leakguard.ood as ood_mod
 from eeg_leakguard.calibration import audit_calibration
 from eeg_leakguard.ood import (
     KNNScorer,
     MahalanobisScorer,
     MSPScorer,
+    _count_exact_1nn_matches,
     audit_ood,
     compute_ood_metrics,
 )
@@ -399,6 +403,138 @@ def test_knn_k_clamping_and_zero_norm_vectors() -> None:
     assert codes["OOD_KNN_ZERO_NORM_VECTORS"] == Severity.WARNING
     assert res.auroc is not None and math.isfinite(res.auroc)
     assert res.fpr_at_95_tpr is not None and math.isfinite(res.fpr_at_95_tpr)
+
+
+def test_knn_chunked_gemm_matches_bruteforce_and_extreme_scales(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Chunked GEMM kNN matches brute-force cdist across scales, offsets, and duplicates."""
+    rng = np.random.default_rng(314)
+    n_train, n_query, d = 180, 170, 32
+
+    # Force multi-chunk execution on small test matrices.
+    monkeypatch.setattr(ood_mod, "_KNN_TARGET_CHUNK_ELEMENTS", 1024)
+
+    base_tr = rng.normal(size=(n_train, d))
+    base_q = rng.normal(size=(n_query, d))
+    # Embed exact duplicates spanning chunk boundaries (start, middle, end).
+    dup_indices = [0, 63, 64, 127, 128, n_query - 1]
+    for q_idx, tr_idx in zip(dup_indices, [5, 20, 77, 100, 150, n_train - 1], strict=True):
+        base_q[q_idx] = base_tr[tr_idx]
+
+    cases = [
+        ("unit_scale", base_tr, base_q),
+        ("volt_1e-6", 1e-6 * base_tr, 1e-6 * base_q),
+        ("offset_1e+6", 1e6 + 1e-2 * base_tr, 1e6 + 1e-2 * base_q),
+    ]
+    clustered_tr = np.zeros((n_train, d), dtype=np.float64)
+    clustered_tr[:, 0] = 1.0
+    clustered_tr += 1e-5 * rng.normal(size=(n_train, d))
+    clustered_q = np.zeros((n_query, d), dtype=np.float64)
+    clustered_q[:, 0] = 1.0
+    clustered_q += 1e-5 * rng.normal(size=(n_query, d))
+    clustered_q[dup_indices] = clustered_tr[[5, 20, 77, 100, 150, n_train - 1]]
+    cases.append(("clustered_unit", clustered_tr, clustered_q))
+
+    for name, X_tr, X_q in cases:
+        for metric, normalize, k in (
+            ("l2", False, 1),
+            ("l2", False, 5),
+            ("l2", True, 1),
+            ("l2", True, 5),
+            ("cosine", True, 5),
+        ):
+            scorer = KNNScorer(k=k, metric=metric, normalize=normalize).fit(X_tr)
+            got = scorer.score(X_q)
+
+            if normalize or metric == "cosine":
+                ref_tr, _ = ood_mod._maybe_normalize_rows(X_tr, do_normalize=True)
+                ref_q, _ = ood_mod._maybe_normalize_rows(X_q, do_normalize=True)
+            else:
+                ref_tr, ref_q = X_tr, X_q
+
+            if metric == "cosine":
+                ref_dists = cdist(ref_q, ref_tr, metric="cosine")
+            else:
+                ref_dists = cdist(ref_q, ref_tr, metric="euclidean")
+            expected = np.partition(ref_dists, kth=k - 1, axis=1)[:, k - 1]
+            scale = float(np.max(expected)) if expected.size else 1.0
+            if metric == "cosine":
+                # 1 - dot(u, v) near 1.0 is bounded by float64 eps (~2.2e-16), not scale.
+                assert np.allclose(got, expected, rtol=1e-10, atol=1e-14), (
+                    f"Mismatch in {name} (metric={metric}, normalize={normalize}, k={k})"
+                )
+            else:
+                assert np.allclose(got, expected, rtol=1e-10, atol=1e-12 * max(scale, 1e-30)), (
+                    f"Mismatch in {name} (metric={metric}, normalize={normalize}, k={k})"
+                )
+            if k == 1:
+                # Exact duplicates must stay exact to near machine zero, not sqrt(eps).
+                dup_tol = 1e-14 * max(float(np.max(np.abs(ref_tr))), 1e-30)
+                assert np.all(got[dup_indices] <= dup_tol), (
+                    f"Exact dup error in {name}: {got[dup_indices]}"
+                )
+
+
+def test_exact_1nn_match_chunk_boundaries_and_extreme_scales(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exact 1-NN check fires accurately across chunk boundaries, 1e-6 V, and 1e+6 offset."""
+    rng = np.random.default_rng(2025)
+    n_train, n_id, d = 200, 190, 24
+
+    monkeypatch.setattr(ood_mod, "_KNN_TARGET_CHUNK_ELEMENTS", 1024)
+
+    for scale_label, tr_base in [
+        ("unit", rng.normal(size=(n_train, d))),
+        ("volt_1e-6", 1e-6 * rng.normal(size=(n_train, d))),
+        ("offset_1e+6", 1e6 + 1e-2 * rng.normal(size=(n_train, d))),
+    ]:
+        # Disjoint ID queries -> 0 exact matches.
+        if scale_label == "unit":
+            id_disjoint = rng.normal(loc=0.5, size=(n_id, d))
+        elif scale_label == "volt_1e-6":
+            id_disjoint = 1e-6 * rng.normal(loc=0.5, size=(n_id, d))
+        else:
+            id_disjoint = 1e6 + 1e-2 * rng.normal(loc=0.5, size=(n_id, d))
+
+        res_zero = _count_exact_1nn_matches(tr_base, id_disjoint, tol=1e-12)
+        assert res_zero == (0, 0.0), f"False match at {scale_label}: {res_zero}"
+
+        # Place exact duplicates spanning chunk boundaries (rows 0..99).
+        # Also insert a near-distractor in tr_base beside row 0 so rounding swap cannot hide it.
+        tr_with_near = tr_base.copy()
+        jitter_step = 1e-9 if scale_label != "volt_1e-6" else 1e-15
+        tr_with_near[-1] = tr_base[0] + jitter_step
+        id_mixed = id_disjoint.copy()
+        exact_rows = list(range(0, 190, 2))
+        for i, r in enumerate(exact_rows):
+            id_mixed[r] = tr_with_near[i % (n_train - 1)]
+
+        res_mixed = _count_exact_1nn_matches(tr_with_near, id_mixed, tol=1e-12)
+        assert res_mixed is not None
+        assert res_mixed[0] == len(exact_rows), f"Missed exact match at {scale_label}: {res_mixed}"
+        assert res_mixed[1] == pytest.approx(len(exact_rows) / float(n_id), abs=1e-12)
+
+    # Constant training matrix (tr_scale == 0.0) fast path.
+    X_const = np.full((50, 8), 3.0, dtype=np.float64)
+    X_q = np.vstack((np.full((10, 8), 3.0), np.full((10, 8), 4.0)))
+    assert _count_exact_1nn_matches(X_const, X_q, tol=1e-12) == (10, 0.5)
+
+
+def test_knn_large_scale_timing_sanity() -> None:
+    """Realistic large-scale kNN (N_train=10k, N_eval=3k, d=128) completes within seconds."""
+    rng = np.random.default_rng(7)
+    X_tr = rng.normal(size=(10_000, 128))
+    X_ev = rng.normal(size=(3_000, 128))
+
+    for normalize in (True, False):
+        t0 = time.perf_counter()
+        scores = KNNScorer(k=10, metric="l2", normalize=normalize).fit(X_tr).score(X_ev)
+        elapsed = time.perf_counter() - t0
+        assert scores.shape == (3_000,)
+        assert np.all(np.isfinite(scores))
+        assert elapsed < 3.0, f"kNN (normalize={normalize}) too slow: {elapsed:.2f}s"
 
 
 # ---------------------------------------------------------------------------
