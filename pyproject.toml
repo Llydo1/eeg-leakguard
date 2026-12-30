@@ -57,6 +57,12 @@ all = [
     "torch>=2.0",
 ]
 
+[project.urls]
+Homepage = "https://github.com/Llydo1/eeg-leakguard"
+Repository = "https://github.com/Llydo1/eeg-leakguard"
+Issues = "https://github.com/Llydo1/eeg-leakguard/issues"
+Documentation = "https://github.com/Llydo1/eeg-leakguard/tree/main/docs"
+
 [project.scripts]
 eeg-leakguard = "eeg_leakguard.cli:main"
 

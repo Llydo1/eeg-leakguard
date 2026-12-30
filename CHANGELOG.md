@@ -17,4 +17,4 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Command-line interface (`eeg_leakguard.cli`)**: `eeg-leakguard` entry point providing `audit-splits`, `audit-overlap`, `audit-calibration`, `audit-ood`, and `audit-all` subcommands with `--strict`, `--out`, and `--version`.
 - **Reproducible synthetic demo & documentation**: `experiments/run_biosignal_audit_demo.py`, `experiments/README.md`, `experiments/sample_audit_report.json`, `docs/API_SPEC.md`, `docs/quickstart.md`, `docs/ai_disclosure.md`, `CITATION.cff`, `CONTRIBUTING.md`, GitHub issue templates, and JOSS paper draft (`paper/paper.md`, `paper/paper.bib`).
 
-[0.1.0]: https://github.com/OWNER/eeg-leakguard/releases/tag/v0.1.0
+[0.1.0]: https://github.com/Llydo1/eeg-leakguard/releases/tag/v0.1.0

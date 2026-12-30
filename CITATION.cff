@@ -5,6 +5,8 @@ version: 0.1.0
 date-released: "2026-12-30"
 license: MIT
 type: software
+repository-code: "https://github.com/Llydo1/eeg-leakguard"
+url: "https://github.com/Llydo1/eeg-leakguard"
 authors:
   - family-names: "Ngô"
     given-names: "Trần Anh Quân"
