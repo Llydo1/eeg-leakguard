@@ -12,12 +12,198 @@ AUPRC (OOD positive), and ``fpr_ood_at_95_tpr_id`` for ``FPR@95TPR``.
 
 from __future__ import annotations
 
+import math
 from typing import Any, Literal
 
 import numpy as np
 from numpy.typing import ArrayLike
+from scipy.linalg import LinAlgError, cho_factor, cho_solve
+from scipy.spatial.distance import cdist
+from scipy.stats import rankdata
 
-from eeg_leakguard.schema import OODAuditResult
+from eeg_leakguard.schema import AuditStatus, Finding, OODAuditResult, Severity
+
+_PROB_BOUND_TOL: float = 1e-6
+_PROB_SUM_TOL: float = 1e-3
+_ZERO_VAR_TRACE_EPS: float = 1e-12
+_LW_DELTA_EPS: float = 1e-15
+_KNN_TARGET_CHUNK_ELEMENTS: int = 4_000_000
+
+
+def _validate_finite_float(
+    value: Any,
+    *,
+    name: str,
+    minimum: float | None = None,
+    maximum: float | None = None,
+    strictly_positive: bool = False,
+) -> float:
+    """Validate that ``value`` is a finite non-boolean float within bounds."""
+    if isinstance(value, bool) or not isinstance(value, (int, float, np.integer, np.floating)):
+        raise ValueError(f"{name} must be a finite float, got {type(value).__name__}.")
+    fval = float(value)
+    if not math.isfinite(fval):
+        raise ValueError(f"{name} must be finite, got {value!r}.")
+    if strictly_positive and fval <= 0.0:
+        raise ValueError(f"{name} must be strictly positive, got {fval}.")
+    if minimum is not None and fval < minimum:
+        raise ValueError(f"{name} must be >= {minimum}, got {fval}.")
+    if maximum is not None and fval > maximum:
+        raise ValueError(f"{name} must be <= {maximum}, got {fval}.")
+    return fval
+
+
+def _validate_1d_scores(scores: ArrayLike, *, name: str) -> np.ndarray:
+    """Validate a 1D non-empty finite numeric score vector."""
+    arr = np.asarray(scores)
+    if arr.dtype.kind not in ("i", "u", "f"):
+        raise ValueError(f"{name} must be a numeric array, got dtype {arr.dtype}.")
+    arr_f = arr.astype(np.float64, copy=False)
+    if arr_f.ndim != 1:
+        raise ValueError(f"{name} must be a 1D array, got shape {arr_f.shape}.")
+    if arr_f.size == 0:
+        raise ValueError(f"{name} must be non-empty.")
+    if not np.all(np.isfinite(arr_f)):
+        raise ValueError(f"{name} contains NaN or Inf values.")
+    return arr_f
+
+
+def _validate_features_2d(X: ArrayLike, *, name: str) -> np.ndarray:
+    """Validate a 2D non-empty finite numeric feature matrix of shape ``(N, p)``."""
+    arr = np.asarray(X)
+    if arr.dtype.kind not in ("i", "u", "f"):
+        raise ValueError(f"{name} must be a numeric array, got dtype {arr.dtype}.")
+    arr_f = arr.astype(np.float64, copy=False)
+    if arr_f.ndim != 2:
+        raise ValueError(f"{name} must be a 2D array of shape (N, p), got shape {arr_f.shape}.")
+    if arr_f.shape[0] == 0 or arr_f.shape[1] == 0:
+        raise ValueError(
+            f"{name} must be non-empty with shape (N >= 1, p >= 1), got {arr_f.shape}."
+        )
+    if not np.all(np.isfinite(arr_f)):
+        raise ValueError(f"{name} contains NaN or Inf values.")
+    return arr_f
+
+
+def _validate_train_labels(y_train: ArrayLike, *, n_samples: int) -> np.ndarray:
+    """Validate optional 1D integer training labels of length ``n_samples``."""
+    arr = np.asarray(y_train)
+    if arr.ndim != 1:
+        raise ValueError(f"y_train must be a 1D array, got shape {arr.shape}.")
+    if arr.size != n_samples:
+        raise ValueError(
+            f"y_train length ({arr.size}) does not match X_train rows ({n_samples})."
+        )
+    if arr.dtype.kind == "b":
+        raise ValueError("y_train must contain integer class labels, not booleans.")
+    if arr.dtype.kind in ("i", "u"):
+        return arr.astype(np.int64, copy=False)
+    if arr.dtype.kind == "f":
+        if not np.all(np.isfinite(arr)):
+            raise ValueError("y_train contains NaN or Inf values.")
+        if not np.all(np.floor(arr) == arr):
+            raise ValueError("y_train must contain integer class labels, got non-integer floats.")
+        return arr.astype(np.int64)
+    raise ValueError(f"y_train must contain integer class labels, got dtype {arr.dtype}.")
+
+
+def _validate_msp_input(
+    X: ArrayLike,
+    *,
+    input_type: Literal["logits", "probs"],
+    name: str = "X",
+) -> np.ndarray:
+    """Validate MSP logits or probabilities and promote 1D binary inputs to ``(N, 2)``."""
+    arr = np.asarray(X)
+    if arr.dtype.kind not in ("i", "u", "f"):
+        raise ValueError(f"{name} must be a numeric array, got dtype {arr.dtype}.")
+    arr_f = arr.astype(np.float64, copy=False)
+    if arr_f.size == 0:
+        raise ValueError(f"{name} must be non-empty.")
+    if not np.all(np.isfinite(arr_f)):
+        raise ValueError(f"{name} contains NaN or Inf values.")
+
+    if input_type == "logits":
+        if arr_f.ndim == 1:
+            return np.column_stack((np.zeros_like(arr_f), arr_f))
+        if arr_f.ndim == 2:
+            if arr_f.shape[1] < 2:
+                raise ValueError(
+                    f"2D {name} logits must have at least 2 classes, got shape {arr_f.shape}. "
+                    "Pass a 1D array of shape (N,) for binary logits."
+                )
+            return arr_f
+        raise ValueError(f"{name} must be 1D or 2D for MSP, got shape {arr_f.shape}.")
+
+    # input_type == "probs"
+    if arr_f.ndim == 1:
+        if np.any(arr_f < -_PROB_BOUND_TOL) or np.any(arr_f > 1.0 + _PROB_BOUND_TOL):
+            raise ValueError(
+                f"1D {name} probabilities must lie in [0, 1] (within tolerance {_PROB_BOUND_TOL})."
+            )
+        p_pos = np.clip(arr_f, 0.0, 1.0)
+        return np.column_stack((1.0 - p_pos, p_pos))
+
+    if arr_f.ndim == 2:
+        if arr_f.shape[1] < 2:
+            raise ValueError(
+                f"2D {name} probabilities must have at least 2 classes, got shape {arr_f.shape}. "
+                "Pass a 1D array of shape (N,) for binary probabilities."
+            )
+        if np.any(arr_f < -_PROB_BOUND_TOL) or np.any(arr_f > 1.0 + _PROB_BOUND_TOL):
+            raise ValueError(
+                f"{name} probabilities must lie in [0, 1] (within tolerance {_PROB_BOUND_TOL})."
+            )
+        row_sums = np.sum(arr_f, axis=1)
+        if np.any(np.abs(row_sums - 1.0) > _PROB_SUM_TOL):
+            max_dev = float(np.max(np.abs(row_sums - 1.0)))
+            raise ValueError(
+                f"{name} probability rows must sum to 1.0 within {_PROB_SUM_TOL}; "
+                f"observed max deviation {max_dev:.6g}."
+            )
+        out = np.clip(arr_f, 0.0, 1.0)
+        clipped_sums = np.sum(out, axis=1)
+        needs_renorm = clipped_sums != 1.0
+        if np.any(needs_renorm):
+            out = out.copy()
+            out[needs_renorm] /= clipped_sums[needs_renorm, None]
+            out = np.clip(out, 0.0, 1.0)
+        return out
+
+    raise ValueError(f"{name} must be 1D or 2D for MSP, got shape {arr_f.shape}.")
+
+
+def _softmax(logits: np.ndarray, *, temperature: float = 1.0) -> np.ndarray:
+    """Numerically stable row-wise softmax ``softmax(logits / temperature)``."""
+    row_max = np.max(logits, axis=1, keepdims=True)
+    shifted = (logits - row_max) / temperature
+    exp_shifted = np.exp(shifted)
+    probs = exp_shifted / np.sum(exp_shifted, axis=1, keepdims=True)
+    return np.clip(probs, 0.0, 1.0)
+
+
+def _score_summary_stats(scores: np.ndarray) -> dict[str, float]:
+    """Compute descriptive summary statistics for a 1D finite score vector."""
+    return {
+        "min": float(np.min(scores)),
+        "max": float(np.max(scores)),
+        "mean": float(np.mean(scores)),
+        "std": float(np.std(scores, ddof=0)),
+        "median": float(np.median(scores)),
+        "q95": float(np.quantile(scores, 0.95)),
+    }
+
+
+def _maybe_normalize_rows(X: np.ndarray, *, do_normalize: bool) -> tuple[np.ndarray, int]:
+    """Optionally L2-normalize rows while keeping zero-norm rows safely at zero."""
+    if not do_normalize:
+        return X.copy(), 0
+    norms = np.linalg.norm(X, axis=1, keepdims=True)
+    zero_mask = norms[:, 0] == 0.0
+    n_zero = int(np.sum(zero_mask))
+    safe_norms = np.where(norms > 0.0, norms, 1.0)
+    normalized = X / safe_norms
+    return normalized, n_zero
 
 
 def compute_ood_metrics(
@@ -44,7 +230,57 @@ def compute_ood_metrics(
         Dictionary containing ``auroc``, ``auprc``, ``fpr_at_95_tpr``,
         ``threshold_at_95_tpr``, ``id_score_stats``, and ``ood_score_stats``.
     """
-    raise NotImplementedError("compute_ood_metrics will be implemented in Stage 1.")
+    tpr = _validate_finite_float(
+        tpr_level, name="tpr_level", maximum=1.0, strictly_positive=True
+    )
+    s_id = _validate_1d_scores(id_scores, name="id_scores")
+    s_ood = _validate_1d_scores(ood_scores, name="ood_scores")
+
+    n_id = int(s_id.size)
+    n_ood = int(s_ood.size)
+
+    # Exact tie-aware Mann-Whitney U AUROC (OOD positive, higher_is_ood)
+    all_scores = np.concatenate((s_id, s_ood))
+    ranks = rankdata(all_scores, method="average")
+    ood_rank_sum = float(np.sum(ranks[n_id:]))
+    u_stat = ood_rank_sum - (n_ood * (n_ood + 1)) / 2.0
+    auroc = float(np.clip(u_stat / (n_id * n_ood), 0.0, 1.0))
+
+    # Exact step-function Average Precision (AUPRC) over unique descending thresholds
+    all_labels = np.concatenate(
+        (np.zeros(n_id, dtype=np.int64), np.ones(n_ood, dtype=np.int64))
+    )
+    order = np.argsort(-all_scores, kind="mergesort")
+    sorted_scores = all_scores[order]
+    sorted_labels = all_labels[order]
+
+    cum_tp = np.cumsum(sorted_labels, dtype=np.float64)
+    cum_total = np.arange(1, sorted_labels.size + 1, dtype=np.float64)
+    distinct_mask = np.empty(sorted_scores.size, dtype=bool)
+    distinct_mask[:-1] = sorted_scores[:-1] != sorted_scores[1:]
+    distinct_mask[-1] = True
+
+    tp = cum_tp[distinct_mask]
+    total = cum_total[distinct_mask]
+    rec = tp / float(n_ood)
+    prec = tp / total
+    rec_prev = np.concatenate(([0.0], rec[:-1]))
+    auprc = float(np.clip(np.sum((rec - rec_prev) * prec), 0.0, 1.0))
+
+    # Exact FPR@95TPR under fpr_ood_at_95_tpr_id (non-strict <= tau_95 tie policy)
+    sorted_id = np.sort(s_id)
+    k_95 = min(max(int(math.ceil(tpr * n_id)), 1), n_id)
+    tau_95 = float(sorted_id[k_95 - 1])
+    fpr_at_95_tpr = float(np.mean(s_ood <= tau_95))
+
+    return {
+        "auroc": auroc,
+        "auprc": auprc,
+        "fpr_at_95_tpr": fpr_at_95_tpr,
+        "threshold_at_95_tpr": tau_95,
+        "id_score_stats": _score_summary_stats(s_id),
+        "ood_score_stats": _score_summary_stats(s_ood),
+    }
 
 
 class MSPScorer:
@@ -67,10 +303,9 @@ class MSPScorer:
     ) -> None:
         if input_type not in ("logits", "probs"):
             raise ValueError(f"input_type must be 'logits' or 'probs', got {input_type!r}.")
-        if temperature <= 0.0:
-            raise ValueError("temperature must be strictly positive.")
+        temp = _validate_finite_float(temperature, name="temperature", strictly_positive=True)
         self.input_type = input_type
-        self.temperature = float(temperature)
+        self.temperature = temp
         self.n_train_: int = 0
         self.feature_dim_: int | None = None
         self.is_fitted_: bool = False
@@ -81,7 +316,17 @@ class MSPScorer:
         y_train: ArrayLike | None = None,
     ) -> MSPScorer:
         """Validate optional ID training reference metadata (MSP is parameter-free)."""
-        raise NotImplementedError("MSPScorer.fit will be implemented in Stage 1.")
+        if X_train is not None:
+            X_2d = _validate_msp_input(X_train, input_type=self.input_type, name="X_train")
+            if y_train is not None:
+                _validate_train_labels(y_train, n_samples=X_2d.shape[0])
+            self.n_train_ = int(X_2d.shape[0])
+            self.feature_dim_ = int(X_2d.shape[1])
+        else:
+            self.n_train_ = 0
+            self.feature_dim_ = None
+        self.is_fitted_ = True
+        return self
 
     def score(self, X: ArrayLike) -> np.ndarray:
         """Compute ``1 - max_c softmax(X / T)_c`` (or ``1 - max_c X_c`` for probs).
@@ -96,7 +341,18 @@ class MSPScorer:
         np.ndarray
             1D ``float64`` array of shape ``(N,)`` in ``[0, 1]`` (``higher_is_ood``).
         """
-        raise NotImplementedError("MSPScorer.score will be implemented in Stage 1.")
+        X_2d = _validate_msp_input(X, input_type=self.input_type, name="X")
+        if self.feature_dim_ is not None and X_2d.shape[1] != self.feature_dim_:
+            raise ValueError(
+                f"Expected input with {self.feature_dim_} classes (matching fit), "
+                f"got {X_2d.shape[1]}."
+            )
+        probs = (
+            _softmax(X_2d, temperature=self.temperature)
+            if self.input_type == "logits"
+            else X_2d
+        )
+        return np.clip(1.0 - np.max(probs, axis=1), 0.0, 1.0).astype(np.float64)
 
 
 class MahalanobisScorer:
@@ -134,18 +390,32 @@ class MahalanobisScorer:
             raise ValueError(
                 f"covariance_method must be 'ledoit_wolf' or 'ridge', got {covariance_method!r}."
             )
-        if shrinkage is not None and not (0.0 <= shrinkage <= 1.0):
-            raise ValueError("shrinkage must lie in [0.0, 1.0].")
-        if ridge_eps <= 0.0:
-            raise ValueError("ridge_eps must be strictly positive.")
+        shrink_val = (
+            None
+            if shrinkage is None
+            else _validate_finite_float(
+                shrinkage, name="shrinkage", minimum=0.0, maximum=1.0
+            )
+        )
+        eps_val = _validate_finite_float(ridge_eps, name="ridge_eps", strictly_positive=True)
         self.covariance_method = covariance_method
-        self.shrinkage = shrinkage
-        self.ridge_eps = float(ridge_eps)
+        self.shrinkage = shrink_val
+        self.ridge_eps = eps_val
         self.class_conditional = bool(class_conditional)
+
         self.shrinkage_alpha_: float | None = None
         self.feature_dim_: int | None = None
         self.n_train_: int = 0
         self.is_fitted_: bool = False
+        self.classes_: np.ndarray | None = None
+        self.means_: np.ndarray | None = None
+        self.covariance_: np.ndarray | None = None
+        self.jitter_applied_: bool = False
+        self.eigh_fallback_used_: bool = False
+        self.warnings_: list[dict[str, Any]] = []
+        self._cho_factor: tuple[np.ndarray, bool] | None = None
+        self._eigh_vecs: np.ndarray | None = None
+        self._eigh_inv_vals: np.ndarray | None = None
 
     def fit(
         self,
@@ -166,7 +436,171 @@ class MahalanobisScorer:
         MahalanobisScorer
             Fitted scorer instance.
         """
-        raise NotImplementedError("MahalanobisScorer.fit will be implemented in Stage 1.")
+        X = _validate_features_2d(X_train, name="X_train")
+        n_train, p = X.shape
+
+        warnings_list: list[dict[str, Any]] = []
+        jitter_applied = False
+        eigh_fallback_used = False
+
+        if y_train is not None:
+            y = _validate_train_labels(y_train, n_samples=n_train)
+        else:
+            y = None
+
+        if self.class_conditional and y is not None:
+            classes = np.unique(y)
+            means = np.empty((classes.size, p), dtype=np.float64)
+            residuals = np.empty_like(X, dtype=np.float64)
+            for idx, cls_val in enumerate(classes):
+                mask = y == cls_val
+                mu_c = np.mean(X[mask], axis=0)
+                means[idx] = mu_c
+                residuals[mask] = X[mask] - mu_c
+        else:
+            classes = None
+            mu = np.mean(X, axis=0)
+            means = mu[None, :]
+            residuals = X - mu
+
+        # MLE tied sample covariance S = (1 / n) R^T R
+        S = (residuals.T @ residuals) / float(n_train)
+        S = 0.5 * (S + S.T)
+        mu_tr = float(np.trace(S)) / float(p)
+
+        if self.covariance_method == "ledoit_wolf":
+            s_frob_sq = float(np.sum(S * S))
+            diff = S.copy()
+            diff.flat[:: p + 1] -= mu_tr
+            delta_sq = float(np.sum(diff * diff))
+
+            if self.shrinkage is not None:
+                alpha = float(self.shrinkage)
+            else:
+                # Analytical Ledoit-Wolf shrinkage toward mu_tr * I_p:
+                # beta^2 = (1 / n^2) sum_i ||R_i R_i^T - S||_F^2
+                #        = (1 / n^2) sum_i ||R_i||_2^4 - (1 / n) ||S||_F^2
+                row_norm_sq = np.sum(residuals * residuals, axis=1)
+                beta_sq = max(
+                    0.0,
+                    float(np.sum(row_norm_sq * row_norm_sq)) / float(n_train * n_train)
+                    - s_frob_sq / float(n_train),
+                )
+                if delta_sq <= _LW_DELTA_EPS:
+                    alpha = 1.0
+                else:
+                    alpha = float(np.clip(min(beta_sq, delta_sq) / delta_sq, 0.0, 1.0))
+
+            shrinkage_alpha: float | None = alpha
+            sigma = (1.0 - alpha) * S
+            sigma.flat[:: p + 1] += alpha * mu_tr
+            sigma = 0.5 * (sigma + sigma.T)
+
+            if mu_tr <= _ZERO_VAR_TRACE_EPS:
+                sigma.flat[:: p + 1] += self.ridge_eps
+                jitter_applied = True
+                warnings_list.append(
+                    {
+                        "code": "OOD_MAHALANOBIS_JITTER_APPLIED",
+                        "message": (
+                            f"Training covariance trace/dim ({mu_tr:.3e}) <= "
+                            f"{_ZERO_VAR_TRACE_EPS:.1e} (near-zero-variance features); "
+                            f"added ridge_eps={self.ridge_eps:.3e} diagonal jitter."
+                        ),
+                        "details": {
+                            "reason": "zero_variance_features",
+                            "mu_tr": mu_tr,
+                            "ridge_eps": self.ridge_eps,
+                        },
+                    }
+                )
+        else:
+            shrinkage_alpha = None
+            sigma = S.copy()
+            sigma.flat[:: p + 1] += self.ridge_eps
+            sigma = 0.5 * (sigma + sigma.T)
+            if mu_tr <= _ZERO_VAR_TRACE_EPS:
+                warnings_list.append(
+                    {
+                        "code": "OOD_MAHALANOBIS_ZERO_VARIANCE",
+                        "message": (
+                            f"Training covariance trace/dim ({mu_tr:.3e}) <= "
+                            f"{_ZERO_VAR_TRACE_EPS:.1e} (near-zero-variance features); "
+                            f"relying on ridge_eps={self.ridge_eps:.3e} diagonal loading."
+                        ),
+                        "details": {
+                            "reason": "zero_variance_features",
+                            "mu_tr": mu_tr,
+                            "ridge_eps": self.ridge_eps,
+                        },
+                    }
+                )
+
+        # Cholesky factorization with diagonal jitter and eigh eigenvalue-floor fallback
+        cho_fac: tuple[np.ndarray, bool] | None = None
+        eigh_vecs: np.ndarray | None = None
+        eigh_inv_vals: np.ndarray | None = None
+
+        try:
+            cho_fac = cho_factor(sigma, lower=True, check_finite=False)
+        except LinAlgError:
+            if not jitter_applied:
+                sigma = sigma.copy()
+                sigma.flat[:: p + 1] += self.ridge_eps
+                sigma = 0.5 * (sigma + sigma.T)
+                jitter_applied = True
+                warnings_list.append(
+                    {
+                        "code": "OOD_MAHALANOBIS_JITTER_APPLIED",
+                        "message": (
+                            "Regularized covariance matrix was numerically non-SPD; "
+                            f"added ridge_eps={self.ridge_eps:.3e} diagonal jitter."
+                        ),
+                        "details": {
+                            "reason": "non_spd_covariance",
+                            "ridge_eps": self.ridge_eps,
+                        },
+                    }
+                )
+            try:
+                cho_fac = cho_factor(sigma, lower=True, check_finite=False)
+            except LinAlgError:
+                eigvals, eigvecs = np.linalg.eigh(sigma)
+                min_eig = float(np.min(eigvals))
+                eigvals_floored = np.maximum(eigvals, self.ridge_eps)
+                eigh_vecs = eigvecs
+                eigh_inv_vals = 1.0 / eigvals_floored
+                sigma = (eigvecs * eigvals_floored) @ eigvecs.T
+                sigma = 0.5 * (sigma + sigma.T)
+                eigh_fallback_used = True
+                warnings_list.append(
+                    {
+                        "code": "OOD_MAHALANOBIS_EIGH_FALLBACK",
+                        "message": (
+                            "Cholesky factorization failed even after jitter; used symmetric "
+                            f"eigendecomposition with eigenvalue floor {self.ridge_eps:.3e}."
+                        ),
+                        "details": {
+                            "min_eigenvalue_before_floor": min_eig,
+                            "ridge_eps": self.ridge_eps,
+                        },
+                    }
+                )
+
+        self.classes_ = classes
+        self.means_ = means
+        self.covariance_ = sigma
+        self.shrinkage_alpha_ = shrinkage_alpha
+        self.feature_dim_ = int(p)
+        self.n_train_ = int(n_train)
+        self.jitter_applied_ = jitter_applied
+        self.eigh_fallback_used_ = eigh_fallback_used
+        self.warnings_ = warnings_list
+        self._cho_factor = cho_fac
+        self._eigh_vecs = eigh_vecs
+        self._eigh_inv_vals = eigh_inv_vals
+        self.is_fitted_ = True
+        return self
 
     def score(self, X: ArrayLike) -> np.ndarray:
         """Compute minimum Mahalanobis distance to fitted ID mean(s).
@@ -181,7 +615,30 @@ class MahalanobisScorer:
         np.ndarray
             1D non-negative ``float64`` array of shape ``(N,)`` (``higher_is_ood``).
         """
-        raise NotImplementedError("MahalanobisScorer.score will be implemented in Stage 1.")
+        if not self.is_fitted_ or self.means_ is None or self.feature_dim_ is None:
+            raise RuntimeError("MahalanobisScorer must be fitted before calling score().")
+        X_arr = _validate_features_2d(X, name="X")
+        if X_arr.shape[1] != self.feature_dim_:
+            raise ValueError(
+                f"Expected X with {self.feature_dim_} features (matching fit), "
+                f"got {X_arr.shape[1]}."
+            )
+
+        min_sq_dists = np.full(X_arr.shape[0], np.inf, dtype=np.float64)
+        for mu_c in self.means_:
+            diff = X_arr - mu_c
+            if self._cho_factor is not None:
+                solved = cho_solve(self._cho_factor, diff.T, check_finite=False)
+                sq_dists = np.maximum(0.0, np.sum(diff.T * solved, axis=0))
+            else:
+                assert self._eigh_vecs is not None and self._eigh_inv_vals is not None
+                proj = diff @ self._eigh_vecs
+                sq_dists = np.maximum(
+                    0.0, np.sum((proj * proj) * self._eigh_inv_vals[None, :], axis=1)
+                )
+            min_sq_dists = np.minimum(min_sq_dists, sq_dists)
+
+        return np.sqrt(min_sq_dists).astype(np.float64)
 
 
 class KNNScorer:
@@ -209,7 +666,7 @@ class KNNScorer:
         metric: Literal["l2", "cosine"] = "l2",
         normalize: bool = True,
     ) -> None:
-        if k < 1:
+        if isinstance(k, bool) or not isinstance(k, (int, np.integer)) or int(k) < 1:
             raise ValueError("k must be an integer >= 1.")
         if metric not in ("l2", "cosine"):
             raise ValueError(f"metric must be 'l2' or 'cosine', got {metric!r}.")
@@ -220,6 +677,10 @@ class KNNScorer:
         self.feature_dim_: int | None = None
         self.n_train_: int = 0
         self.is_fitted_: bool = False
+        self.reference_bank_: np.ndarray | None = None
+        self.k_clamped_: bool = False
+        self.train_zero_norm_count_: int = 0
+        self.warnings_: list[dict[str, Any]] = []
 
     def fit(
         self,
@@ -227,7 +688,91 @@ class KNNScorer:
         y_train: ArrayLike | None = None,
     ) -> KNNScorer:
         """Store ID training reference embeddings strictly from ``X_train``."""
-        raise NotImplementedError("KNNScorer.fit will be implemented in Stage 1.")
+        X = _validate_features_2d(X_train, name="X_train")
+        n_train, p = X.shape
+        if y_train is not None:
+            _validate_train_labels(y_train, n_samples=n_train)
+
+        do_normalize = self.normalize or (self.metric == "cosine")
+        ref_bank, n_zero_train = _maybe_normalize_rows(X, do_normalize=do_normalize)
+
+        warnings_list: list[dict[str, Any]] = []
+        k_eff = min(self.k, n_train)
+        k_clamped = self.k > n_train
+        if k_clamped:
+            warnings_list.append(
+                {
+                    "code": "OOD_KNN_K_CLAMPED",
+                    "message": (
+                        f"Requested k={self.k} exceeds n_train={n_train}; "
+                        f"clamped k_effective to {k_eff}."
+                    ),
+                    "details": {
+                        "requested_k": self.k,
+                        "k_effective": k_eff,
+                        "n_train": n_train,
+                    },
+                }
+            )
+        if n_zero_train > 0:
+            warnings_list.append(
+                {
+                    "code": "OOD_KNN_ZERO_NORM_VECTORS",
+                    "message": (
+                        f"Encountered {n_zero_train} zero-norm vector(s) in X_train during "
+                        "row normalization; retained as zero vectors without division by zero."
+                    ),
+                    "details": {"split": "train", "zero_norm_count": n_zero_train},
+                }
+            )
+
+        self.reference_bank_ = ref_bank
+        self.k_effective_ = int(k_eff)
+        self.feature_dim_ = int(p)
+        self.n_train_ = int(n_train)
+        self.k_clamped_ = k_clamped
+        self.train_zero_norm_count_ = n_zero_train
+        self.warnings_ = warnings_list
+        self.is_fitted_ = True
+        return self
+
+    def _score_with_diagnostics(self, X: ArrayLike) -> tuple[np.ndarray, int]:
+        """Compute kNN distances and return ``(scores, n_zero_norm_rows)`` without mutation."""
+        if (
+            not self.is_fitted_
+            or self.reference_bank_ is None
+            or self.k_effective_ is None
+            or self.feature_dim_ is None
+        ):
+            raise RuntimeError("KNNScorer must be fitted before calling score().")
+
+        X_arr = _validate_features_2d(X, name="X")
+        if X_arr.shape[1] != self.feature_dim_:
+            raise ValueError(
+                f"Expected X with {self.feature_dim_} features (matching fit), "
+                f"got {X_arr.shape[1]}."
+            )
+
+        do_normalize = self.normalize or (self.metric == "cosine")
+        queries, n_zero_query = _maybe_normalize_rows(X_arr, do_normalize=do_normalize)
+
+        n_query = queries.shape[0]
+        k_idx = self.k_effective_ - 1
+        chunk_size = max(1, min(n_query, max(64, _KNN_TARGET_CHUNK_ELEMENTS // self.n_train_)))
+        scores = np.empty(n_query, dtype=np.float64)
+
+        for start in range(0, n_query, chunk_size):
+            end = min(start + chunk_size, n_query)
+            block = queries[start:end]
+            if self.metric == "cosine":
+                dots = block @ self.reference_bank_.T
+                dists = np.clip(1.0 - dots, 0.0, 2.0)
+            else:
+                dists = cdist(block, self.reference_bank_, metric="euclidean")
+            kth = np.partition(dists, kth=k_idx, axis=1)[:, k_idx]
+            scores[start:end] = np.maximum(0.0, kth)
+
+        return scores, n_zero_query
 
     def score(self, X: ArrayLike) -> np.ndarray:
         """Compute distance to the ``k``-th nearest ID training embedding.
@@ -242,7 +787,8 @@ class KNNScorer:
         np.ndarray
             1D non-negative ``float64`` array of shape ``(N,)`` (``higher_is_ood``).
         """
-        raise NotImplementedError("KNNScorer.score will be implemented in Stage 1.")
+        scores, _ = self._score_with_diagnostics(X)
+        return scores
 
 
 def audit_ood(
@@ -310,7 +856,214 @@ def audit_ood(
     OODAuditResult
         Structured OOD detection audit result.
     """
-    raise NotImplementedError("audit_ood will be implemented in Stage 1.")
+    if method not in ("msp", "mahalanobis", "knn"):
+        raise ValueError(
+            f"method must be one of 'msp', 'mahalanobis', 'knn', got {method!r}."
+        )
+    min_auroc_val = (
+        None
+        if min_auroc is None
+        else _validate_finite_float(min_auroc, name="min_auroc", minimum=0.0, maximum=1.0)
+    )
+    max_fpr95_val = (
+        None
+        if max_fpr95 is None
+        else _validate_finite_float(max_fpr95, name="max_fpr95", minimum=0.0, maximum=1.0)
+    )
+
+    findings: list[Finding] = []
+    cov_method_out: str | None = None
+    shrinkage_alpha_out: float | None = None
+    feature_dim_out: int | None = None
+    n_train_out: int = 0
+    method_summary: dict[str, Any] = {}
+
+    if method == "msp":
+        msp_scorer = MSPScorer(input_type=msp_input_type, temperature=msp_temperature)
+        msp_scorer.fit(X_train, y_train)
+        id_2d = _validate_msp_input(X_id_test, input_type=msp_input_type, name="X_id_test")
+        ood_2d = _validate_msp_input(X_ood_test, input_type=msp_input_type, name="X_ood_test")
+        if id_2d.shape[1] != ood_2d.shape[1]:
+            raise ValueError(
+                f"X_id_test class count ({id_2d.shape[1]}) does not match "
+                f"X_ood_test class count ({ood_2d.shape[1]})."
+            )
+        id_scores = msp_scorer.score(id_2d)
+        ood_scores = msp_scorer.score(ood_2d)
+        feature_dim_out = int(id_2d.shape[1])
+        n_train_out = msp_scorer.n_train_
+        method_summary = {
+            "msp_input_type": msp_input_type,
+            "msp_temperature": msp_scorer.temperature,
+        }
+
+    elif method == "mahalanobis":
+        if X_train is None:
+            raise ValueError("X_train is required for method='mahalanobis'.")
+        maha_scorer = MahalanobisScorer(
+            covariance_method=covariance_method,
+            shrinkage=shrinkage,
+            ridge_eps=ridge_eps,
+            class_conditional=class_conditional,
+        )
+        maha_scorer.fit(X_train, y_train)
+        id_scores = maha_scorer.score(X_id_test)
+        ood_scores = maha_scorer.score(X_ood_test)
+        for warn in maha_scorer.warnings_:
+            findings.append(
+                Finding(
+                    code=str(warn["code"]),
+                    module="ood",
+                    severity=Severity.WARNING,
+                    category="quality",
+                    message=str(warn["message"]),
+                    details=dict(warn["details"]),
+                )
+            )
+        cov_method_out = covariance_method
+        shrinkage_alpha_out = maha_scorer.shrinkage_alpha_
+        feature_dim_out = maha_scorer.feature_dim_
+        n_train_out = maha_scorer.n_train_
+        method_summary = {
+            "class_conditional": bool(class_conditional and y_train is not None),
+            "n_classes_fit": int(maha_scorer.means_.shape[0])
+            if maha_scorer.means_ is not None
+            else 0,
+            "jitter_applied": maha_scorer.jitter_applied_,
+            "eigh_fallback_used": maha_scorer.eigh_fallback_used_,
+        }
+
+    else:
+        if X_train is None:
+            raise ValueError("X_train is required for method='knn'.")
+        knn_scorer = KNNScorer(k=k, metric=knn_metric, normalize=knn_normalize)
+        knn_scorer.fit(X_train, y_train)
+        id_scores, n_zero_id = knn_scorer._score_with_diagnostics(X_id_test)
+        ood_scores, n_zero_ood = knn_scorer._score_with_diagnostics(X_ood_test)
+
+        if knn_scorer.k_clamped_:
+            findings.append(
+                Finding(
+                    code="OOD_KNN_K_CLAMPED",
+                    module="ood",
+                    severity=Severity.WARNING,
+                    category="quality",
+                    message=(
+                        f"Requested k={knn_scorer.k} exceeds n_train={knn_scorer.n_train_}; "
+                        f"clamped k_effective to {knn_scorer.k_effective_}."
+                    ),
+                    details={
+                        "requested_k": knn_scorer.k,
+                        "k_effective": knn_scorer.k_effective_,
+                        "n_train": knn_scorer.n_train_,
+                    },
+                )
+            )
+
+        total_zero_norm = knn_scorer.train_zero_norm_count_ + n_zero_id + n_zero_ood
+        if total_zero_norm > 0:
+            findings.append(
+                Finding(
+                    code="OOD_KNN_ZERO_NORM_VECTORS",
+                    module="ood",
+                    severity=Severity.WARNING,
+                    category="quality",
+                    message=(
+                        f"Encountered {total_zero_norm} zero-norm vector(s) during kNN "
+                        "normalization; retained as zero vectors without division by zero."
+                    ),
+                    details={
+                        "train": knn_scorer.train_zero_norm_count_,
+                        "id_test": n_zero_id,
+                        "ood_test": n_zero_ood,
+                    },
+                )
+            )
+
+        feature_dim_out = knn_scorer.feature_dim_
+        n_train_out = knn_scorer.n_train_
+        method_summary = {
+            "knn_metric": knn_metric,
+            "knn_normalize": bool(knn_normalize or knn_metric == "cosine"),
+            "k_requested": knn_scorer.k,
+            "k_effective": knn_scorer.k_effective_,
+            "k_clamped": knn_scorer.k_clamped_,
+        }
+
+    metrics = compute_ood_metrics(id_scores, ood_scores, tpr_level=0.95)
+    auroc = float(metrics["auroc"])
+    auprc = float(metrics["auprc"])
+    fpr95 = float(metrics["fpr_at_95_tpr"])
+    tau95 = float(metrics["threshold_at_95_tpr"])
+
+    auroc_passed = True
+    if min_auroc_val is not None and auroc < min_auroc_val:
+        auroc_passed = False
+        findings.append(
+            Finding(
+                code="OOD_AUROC_BELOW_THRESHOLD",
+                module="ood",
+                severity=Severity.ERROR,
+                category="quality",
+                message=(
+                    f"OOD AUROC ({auroc:.4f}) is below minimum threshold "
+                    f"min_auroc={min_auroc_val:.4f}."
+                ),
+                details={"auroc": auroc, "min_auroc": min_auroc_val},
+            )
+        )
+
+    fpr95_passed = True
+    if max_fpr95_val is not None and fpr95 > max_fpr95_val:
+        fpr95_passed = False
+        findings.append(
+            Finding(
+                code="OOD_FPR95_ABOVE_THRESHOLD",
+                module="ood",
+                severity=Severity.ERROR,
+                category="quality",
+                message=(
+                    f"OOD FPR@95TPR ({fpr95:.4f}) exceeds maximum threshold "
+                    f"max_fpr95={max_fpr95_val:.4f}."
+                ),
+                details={"fpr_at_95_tpr": fpr95, "max_fpr95": max_fpr95_val},
+            )
+        )
+
+    if any(f.severity == Severity.ERROR for f in findings):
+        status = AuditStatus.FAIL
+    elif any(f.severity == Severity.WARNING for f in findings):
+        status = AuditStatus.WARN
+    else:
+        status = AuditStatus.PASS
+
+    summary: dict[str, Any] = {
+        **method_summary,
+        "auroc_passed": auroc_passed,
+        "fpr95_passed": fpr95_passed,
+    }
+
+    return OODAuditResult(
+        status=status,
+        method=method,
+        score_direction="higher_is_ood",
+        fpr95_definition="fpr_ood_at_95_tpr_id",
+        fit_split="train",
+        covariance_method=cov_method_out,
+        shrinkage_alpha=shrinkage_alpha_out,
+        feature_dim=feature_dim_out,
+        n_train=n_train_out,
+        n_id_test=int(id_scores.size),
+        n_ood_test=int(ood_scores.size),
+        auroc=auroc,
+        auprc=auprc,
+        fpr_at_95_tpr=fpr95,
+        threshold_at_95_tpr=tau95,
+        id_score_stats=metrics["id_score_stats"],
+        ood_score_stats=metrics["ood_score_stats"],
+        findings=findings,
+        summary=summary,
+    )
 
 
 __all__ = [
