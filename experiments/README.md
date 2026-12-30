@@ -1,22 +1,37 @@
 # Reproducible Biosignal Audit Demo (`experiments/`)
 
-This directory contains a fast, self-contained, CPU-only benchmark script demonstrating all four core audit modules of `eeg-leakguard` using **only** `numpy`, `scipy`, and `eeg_leakguard` (no `scikit-learn`, `mne`, or `torch` required).
+This directory contains a fast, self-contained, CPU-only benchmark script demonstrating all four core audit modules of `eeg-leakguard` using **only** `numpy`, `scipy`, and `eeg_leakguard` (zero required `scikit-learn`, `mne`, or `torch` imports). An optional offline helper (`plot_demo_figures.py`, using `matplotlib`) renders the 3-panel summary figure from the generated JSON report.
 
-> **Data Provenance Notice**: Default output is tagged `data_source = "SYNTHETIC_EEG_BENCHMARK_DEMO"`. It uses deterministic synthetic 1/f + alpha (10 Hz) / beta (18 Hz) oscillatory signals (`--seed 42`) rather than patient recordings. No raw biosignal binaries or private clinical data are stored in this repository.
+> **Data Provenance Notice**: Default output is tagged `data_source = "SYNTHETIC_EEG_BENCHMARK_DEMO"`. It uses deterministic synthetic `128 Hz` (`64 Hz` Nyquist) 1/f + alpha (`10 Hz`) / beta (`18 Hz`) / gamma (`36 Hz`) multi-channel signals (`--seed 42`), **not** patient recordings. No raw biosignal binaries or private clinical data are stored in this repository.
 
-## Running the Demo
+![3-panel overview of the synthetic EEG audit benchmark](../docs/assets/audit_overview.png)
+
+## Running the Demo & Generating Figures
 
 ```powershell
 # PowerShell
-$env:PYTHONPATH="src"; python experiments/run_biosignal_audit_demo.py --out experiments/sample_audit_report.json
+$env:PYTHONPATH="src"; python experiments/run_biosignal_audit_demo.py --seed 42 --out experiments/sample_audit_report.json --summary-out experiments/sample_audit_summary.md
+python experiments/plot_demo_figures.py
 ```
 
 ```bash
 # POSIX shell
-PYTHONPATH=src python experiments/run_biosignal_audit_demo.py --out experiments/sample_audit_report.json
+PYTHONPATH=src python experiments/run_biosignal_audit_demo.py --seed 42 --out experiments/sample_audit_report.json --summary-out experiments/sample_audit_summary.md
+python experiments/plot_demo_figures.py
 ```
 
-The script completes in under one second (`0.1843 s` on the recorded run), verifies strict RFC-8259 round-trip loading via `AuditReport.from_json()`, asserts zero accidental imports of `sklearn`/`mne`/`torch`, and writes [`sample_audit_report.json`](sample_audit_report.json) (`39,761 bytes`, schema version `1.0.0`, package version `0.1.0`).
+The demo completes in under one second (`0.4695 s` on the recorded run), verifies strict RFC-8259 round-trip loading via `AuditReport.from_json()`, confirms zero accidental imports of `sklearn`/`mne`/`torch`, writes pretty-printed [`sample_audit_report.json`](sample_audit_report.json) (`57,526 bytes`, schema `1.0.0`, package `0.1.0`), and emits [`sample_audit_summary.md`](sample_audit_summary.md).
+
+### Sample Stdout
+
+```text
+Wrote sample_audit_report.json (57526 bytes) | exit_code=2 | data_source=SYNTHETIC_EEG_BENCHMARK_DEMO
+Wrote sample_audit_summary.md
+
+# Sample Audit Summary (`SYNTHETIC_EEG_BENCHMARK_DEMO`)
+- Data source: `SYNTHETIC_EEG_BENCHMARK_DEMO` (seed `42`, `128.0 Hz`, `600` windows)
+- Schema / Package: `1.0.0` / `0.1.0` | Naive split status: `fail` (exit `2`) | Clean split: `pass` (exit `0`)
+```
 
 ### Auditing Real OpenNeuro `CC0` BIDS Metadata
 
@@ -30,62 +45,64 @@ PYTHONPATH=src python experiments/run_biosignal_audit_demo.py \
   --out bids_audit_report.json
 ```
 
-Expected columns: required `split`, plus optional `subject`, `session`, `block`, `start`, `end`, and `label`. For `MNE-Python` `Epochs` objects, use `eeg_leakguard.from_mne_epochs(epochs)` directly (see [`docs/quickstart.md`](../docs/quickstart.md)).
+Expected columns: required `split`, plus optional `subject`, `session`, `block`, `start`, `end`, and `label`. Group keys use consistent `/` delimiters (`{subject}/{session}/{block}`). For `MNE-Python` `Epochs` objects, see [`docs/quickstart.md`](../docs/quickstart.md).
 
 ## Measured Results (`sample_audit_report.json`, `--seed 42`)
 
-All numbers below are copied verbatim from [`sample_audit_report.json`](sample_audit_report.json) (`data_source = "SYNTHETIC_EEG_BENCHMARK_DEMO"`, `runtime_seconds = 0.1843`).
+Summary values below are rounded to 3–4 decimals; full-precision values are stored in [`sample_audit_report.json`](sample_audit_report.json).
 
 ### 1. Split Integrity & Window Overlap (`splits`, `overlap`)
 
-Dataset: 12 synthetic subjects, 8 channels, 32 Hz sampling rate, 80 s recording per subject, 4.0 s sliding windows with 2.0 s stride (50% overlap; 468 windows total), `min_temporal_gap = 5.0 s`, `guard_band = 2.0 s`.
+Dataset: 12 synthetic subjects, 8 channels, `128.0 Hz` sampling rate (`64.0 Hz` Nyquist — unaliased), `102.0 s` recording per subject, `4.0 s` sliding windows with `2.0 s` stride (`50%` overlap; `600` windows total, `50` per subject). Features are Hann-windowed single-sided `rfftfreq` log bandpower across `delta (1–4 Hz)`, `theta (4–8 Hz)`, `alpha (8–12 Hz)`, `beta (15–28 Hz)`, and `gamma (30–45 Hz)` per channel (`40` features). `min_temporal_gap = 5.0 s`, `guard_band = 2.0 s`, near-duplicate check uses `metric = "pearson"` (`threshold = 0.99`, avoiding log-power DC-offset false positives).
 
 | Split Strategy | Status | `exit_code` | Subject / Session / Block Overlap Pairs | Temporal-Gap Violations | Interval Overlaps | Guard-Band Violations | Exact / Near Duplicates |
 | --- | --- | :---: | :---: | :---: | :---: | :---: | :---: |
-| Naive random epoch split (`327/70/71`) | `fail` | `2` | `3 / 3 / 3` | `446` (`min_gap = 2.0 s`) | `228` (`min_signed_gap = -2.0 s`) | `218` | `0 / 0` (`max_cos = 0.886947`) |
-| Clean subject-grouped split (`312/78/78`) | `pass` | `0` | `0 / 0 / 0` | `0` | `0` | `0` | `0 / 0` |
+| Naive random epoch split (`420/90/90`) | `fail` | `2` | `3 / 3 / 3` | `100` (`min_gap = 2.0 s`) | `310` (`min_signed_gap = -2.0 s`) | `263` | `0 / 0` (`max_r = 0.9838`) |
+| Clean subject-grouped split (`400/100/100`) | `pass` | `0` | `0 / 0 / 0` | `0` | `0` | `0` | `0 / 0` |
 
 ### 2. Guard-Band Sensitivity Curve (`audit_guard_band_curve`)
 
-Evaluated on a contiguous within-subject temporal split (`start < 44.0 s` train, `>= 44.0 s` test across 12 recordings; 204 test windows) with synthetic binary predictions:
+Evaluated with a real closed-form ridge linear classifier (`lambda = 5.0`, train-only z-score standardization, `ridge_train_accuracy = 1.0000`, `ridge_test_accuracy_all = 0.7708`) on an exact **60% / 40% contiguous within-subject temporal split** (`30` train / `20` test windows per recording; `240` total test windows) with class-balanced `10 s` state blocks and genuine slow SNR drift past the `60 s` boundary:
 
 | Guard Band (s) | Violating Pairs | Affected Test Windows | Fraction Affected | Surviving Test Windows | Surviving Accuracy |
 | :---: | :---: | :---: | :---: | :---: | :---: |
-| `0.0` | `12` | `12` | `0.0588` | `192` | `0.9219` |
-| `2.0` | `36` | `24` | `0.1176` | `180` | `0.9222` |
-| `5.0` | `120` | `48` | `0.2353` | `156` | `0.9231` |
-| `10.0` | `252` | `72` | `0.3529` | `132` | `0.9242` |
-| `20.0` | `792` | `132` | `0.6471` | `72` | `0.9028` |
-| `30.0` | `1632` | `192` | `0.9412` | `12` | `0.8333` |
+| `0.0` | `12` | `12` | `5.0%` | `228` | `0.7588` |
+| `2.0` | `36` | `24` | `10.0%` | `216` | `0.7454` |
+| `5.0` | `120` | `48` | `20.0%` | `192` | `0.7135` |
+| `10.0` | `252` | `72` | `30.0%` | `168` | `0.6845` |
+| `20.0` | `792` | `132` | `55.0%` | `108` | `0.5556` |
+| `30.0` | `1632` | `192` | `80.0%` | `48` | `0.2500` |
 
 ### 3. Subject-Aware Calibration & Validation-Only Temperature Scaling (`calibration`)
 
-Cohort: 2 dominant well-calibrated subjects contributing `280` epochs each (`560 / 800 = 70.0%`) and 10 overconfident minority subjects contributing `24` epochs each (`240 / 800 = 30.0%`), 3 classes, 15 uniform bins, `max_pooled_macro_gap = 0.05`.
+Cohort: 2 genuinely well-calibrated dominant subjects contributing `420` epochs each (`840 / 1200 = 70.0%`, `ECE`: `0.0413`, `0.0551`) and 6 overconfident minority subjects contributing `60` epochs each (`360 / 1200 = 30.0%`, `ECE`: `0.2627` to `0.4500`). Both `test` (`840/360`) and `val` (`280/120`) share the exact **`70% / 30%`** dominant/minority ratio; `n_bins = 10` (`>= 6` epochs per bin for every subject); `max_pooled_macro_gap = 0.05`.
 
-- **Before scaling**: `pooled_ece = 0.137424`, `subject_macro_ece = 0.381427` (`std = 0.128780`, `min = 0.169455`, `max = 0.581380`), `pooled_vs_macro_gap = 0.244003` -> emits **`CALIBRATION_POOLED_MACRO_DIVERGENCE`** warning; `brier_score = 0.435641`, `nll = 0.929491`.
-- **Validation-only `TemperatureScaler`** (`fit_split = "val"`, `T* = 3.362411`, `converged = true`):
-  - `val_nll`: `1.290853` -> `0.956604` (non-increasing guarantee satisfied)
-  - `test_subject_macro_ece`: `0.381427` -> `0.260629`
-  - `test_pooled_ece`: `0.137424` -> `0.290081`
-  - `test_nll`: `0.929491` -> `0.896010`
-  - `test_brier`: `0.435641` -> `0.525765`
-  - `test_top1_accuracy`: `0.74625` -> `0.74625` (strictly unchanged)
+- **Before scaling**: `pooled_ece = 0.0983`, `subject_macro_ece = 0.2778` (`std = 0.1428`, `min = 0.0413`, `max = 0.4500`), `pooled_vs_macro_gap = 0.1795` → emits **`CALIBRATION_POOLED_MACRO_DIVERGENCE`** warning; `brier_score = 0.5551`, `nll = 1.0351`.
+- **Validation-only `TemperatureScaler`** (`fit_split = "val"`, `T* = 2.2889`, `converged = true`):
+  - `val_nll`: `1.0812` → `0.9397` (non-increasing guarantee satisfied)
+  - `test_subject_macro_ece`: `0.2778` → `0.2026`
+  - `test_pooled_ece`: `0.0983` → `0.0916`
+  - `test_nll`: `1.0351` → `0.9316`
+  - `test_brier`: `0.5551` → `0.5492`
+  - `test_top1_accuracy`: `0.6025` → `0.6025` (strictly unchanged)
 
-Notice how global scaling driven by minority-heavy validation error sharply reduces `subject_macro_ece` and `test_nll` while raising `pooled_ece`, illustrating why pooled calibration alone masks unequal-epoch subject risk.
+Per-subject post-scaling ECE highlights the fundamental trade-off of a single global temperature: minority subjects improve (`0.2627–0.4500` → `0.1583–0.2405`), while already-calibrated dominant subjects become under-confident (`0.0413` → `0.1785`, `0.0551` → `0.1726`).
 
 ### 4. High-Dimensional (`p > n`) Train-Only OOD Detection (`ood`)
 
-Embeddings: `p = 192` features, `n_train = 120` ID training samples (strictly singular MLE covariance), `n_id_test = 120`, `n_ood_test = 120`; OOD simulates orthogonal electrode-artifact shifts. Conventions: `score_direction = "higher_is_ood"`, `fpr95_definition = "fpr_ood_at_95_tpr_id"`, `fit_split = "train"`.
+Embeddings: `p = 140` correlated spectral features, `n_train = 100` ID training samples (3 classes, strictly singular MLE covariance), `n_id_test = 120`, `n_ood_test = 120`. OOD samples simulate broadband/covariance-violating artifact shifts without artificial orthogonalization against the MSP classifier. Conventions: `score_direction = "higher_is_ood"`, `fpr95_definition = "fpr_ood_at_95_tpr_id"`, `fit_split = "train"`.
 
 | Scorer | `feature_dim` | `shrinkage_alpha` | AUROC | AUPRC | FPR@95TPR |
 | --- | :---: | :---: | :---: | :---: | :---: |
-| `MSP (logits)` | `2` | — | `0.457639` | `0.476216` | `0.975000` |
-| `kNN (cosine, k=10)` | `192` | — | `0.540764` | `0.544577` | `0.916667` |
-| `kNN (L2, unnormalized, k=10)` | `192` | — | `0.820903` | `0.801556` | `0.725000` |
-| `Mahalanobis (Ledoit-Wolf)` | `192` | `0.280378` | `0.944306` | `0.950806` | `0.266667` |
+| `Mahalanobis (Ledoit-Wolf)` | `140` | `0.3609` | `0.9944` | `0.9954` | `0.0167` |
+| `kNN (L2, normalized, k=10)` | `140` | — | `0.8400` | `0.8214` | `0.5833` |
+| `kNN (cosine, normalized, k=10)` | `140` | — | `0.8400` | `0.8214` | `0.5833` |
+| `MSP (logits)` | `3` | — | `0.5242` | `0.5072` | `0.9750` |
+
+*Note: For unit-normalized vectors, squared Euclidean distance equals `2 * cosine_distance`, so normalized `kNN (L2)` and `kNN (cosine)` yield strictly identical rank metrics (`AUROC`, `AUPRC`, `FPR@95TPR`).*
 
 ## Deterministic Input Fingerprints (SHA-256 Prefix)
 
-- `synthetic_eeg_windows`: `48a95978e9b9...`
-- `synthetic_cal_test_logits`: `30f1cd040550...`
-- `synthetic_ood_train_embeddings`: `e3518b3532d8...`
+- `synthetic_eeg_bandpower_features`: `8b79edcde066...`
+- `synthetic_cal_test_logits`: `4f82bf927d33...`
+- `synthetic_ood_train_embeddings`: `756415766744...`

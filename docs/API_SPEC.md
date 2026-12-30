@@ -1,4 +1,4 @@
-# `eeg-leakguard` API & Mathematical Specification (Stage 0)
+# `eeg-leakguard` API & Mathematical Specification
 
 - **Schema Version**: `1.0.0`
 - **Package Version**: `0.1.0`
@@ -87,7 +87,7 @@ Given true labels $y_i \in \{0, \dots, C-1\}$ and predicted probability rows $p_
    - **Mean Negative Log-Likelihood (NLL)**:
      $$\operatorname{NLL} = -\frac{1}{N} \sum_{i=1}^{N} \log \operatorname{clip}\!\left(p_{i, y_i},\, 10^{-15},\, 1.0\right)$$
 5. **Validation-Only Temperature Scaling (`fit_split = "val"`)**:
-   - Strictly on $(Z_{\text{val}}, y_{\text{val}})$, minimize convex cross-entropy over $\theta = \log T$ with $T \in [T_{\min}, T_{\max}]$:
+   - Strictly on $(Z_{\text{val}}, y_{\text{val}})$, minimize cross-entropy (convex in inverse temperature $1/T$, unimodal in $\theta = \log T$) with $T \in [T_{\min}, T_{\max}]$:
      $$T^* = \arg\min_{T \in [T_{\min}, T_{\max}]} -\frac{1}{N_{\text{val}}} \sum_{i=1}^{N_{\text{val}}} \log \operatorname{softmax}(z_i / T)_{y_i}$$
    - If numerical optimization yields $\operatorname{NLL}_{\text{val}}(T^*) > \operatorname{NLL}_{\text{val}}(1.0)$, fall back to $T^* = 1.0$, guaranteeing $\operatorname{NLL}_{\text{val}}^{\text{after}} \le \operatorname{NLL}_{\text{val}}^{\text{before}}$.
    - Freeze $T^*$ and evaluate on held-out `logits` (test) without refitting.
@@ -178,11 +178,11 @@ Let $S_{\text{ID}} = \{s_i^{\text{ID}}\}_{i=1}^{n_{\text{ID}}}$ and $S_{\text{OO
 | --- | --- | --- |
 | `eeg-leakguard audit-splits` | `--input` | **CSV / JSON (list of records or column dict) / NPZ**: required `split`; optional `subject`, `session`, `block`, `timestamp`, `label` (overridable via `--*-col`). |
 | `eeg-leakguard audit-overlap` | `--metadata` and/or `--windows` | **Metadata CSV/JSON/NPZ**: `split`, `start`, `end`, opt `group`. **Windows NPZ**: `windows` `(N, ...)`, plus `splits` (if `--metadata` omitted). |
-| `eeg-leakguard audit-calibration` | `--input`, opt `--val-input` | **NPZ** (recommended): `y_true`, and `probs` and/or `logits`, opt `subjects`; `--val-input` NPZ requires `logits`, `y_true`. **CSV/JSON**: `y_true`, opt `subject`, plus `prob_0..prob_{C-1}` or `logit_0..logit_{C-1}` (or `prob`/`logit` for binary). |
+| `eeg-leakguard audit-calibration` | `--input`, opt `--val-input` | **NPZ** (recommended): `y_true`, and `probs` and/or `logits`, opt `subjects`; `--val-input` (**NPZ / CSV / JSON**) requires `logits`, `y_true`. **CSV/JSON**: `y_true`, opt `subject`, plus `prob_0..prob_{C-1}` or `logit_0..logit_{C-1}` (or `prob`/`logit` for binary). |
 | `eeg-leakguard audit-ood` | `--input` | **NPZ**: required `X_id_test`, `X_ood_test`; `X_train` (required for `mahalanobis`/`knn`), opt `y_train`. |
 | `eeg-leakguard audit-all` | `--config` or per-module flags | **JSON config** with optional sections `"splits"`, `"overlap"`, `"calibration"`, `"ood"`, plus `--strict` and `--out`. |
 
-All subcommands support `--strict` (promotes warnings to failures) and `--out <path>` (writes UTF-8 RFC-8259 JSON; writes to stdout when omitted). Top-level `--version` prints `eeg-leakguard 0.1.0`.
+All subcommands support `--strict` (promotes warnings to failures using the category precedence below) and `--out <path>` (writes UTF-8 RFC-8259 JSON; writes to stdout when omitted). Top-level `--version` prints `eeg-leakguard 0.1.0`.
 
 ### 3.2 Exit Code Precedence Table
 
@@ -205,7 +205,7 @@ All subcommands support `--strict` (promotes warnings to failures) and `--out <p
     {
       "name": "splits_metadata",
       "kind": "file",
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "sha256": "<64-hex-sha256-digest-of-metadata.csv>",
       "shape": null,
       "dtype": null,
       "n_bytes": 4096,

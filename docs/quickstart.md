@@ -4,83 +4,98 @@
 
 ## Installation
 
+Install directly from the GitHub release tag (PyPI publishing is not yet live):
+
 ```bash
 # Core library + CLI (NumPy + SciPy only)
-pip install eeg-leakguard
+pip install "git+https://github.com/Llydo1/eeg-leakguard.git@v0.1.0"
 
-# Optional lazy-imported framework adapters
-pip install "eeg-leakguard[sklearn]"
-pip install "eeg-leakguard[mne]"
-pip install "eeg-leakguard[torch]"
-pip install "eeg-leakguard[all]"
+# Or clone and install with optional lazy-imported framework adapters
+git clone https://github.com/Llydo1/eeg-leakguard.git
+cd eeg-leakguard
+pip install -e .
+pip install -e ".[sklearn]"   # or .[mne], .[torch], .[all], .[dev]
 ```
 
-From a local clone:
+## Self-Contained Python API Walkthrough
 
-```bash
-pip install -e ".[dev]"
-```
-
-## Python API Across All Four Core Modules
+The snippet below is fully runnable on its own with only `numpy` and `eeg_leakguard`:
 
 ```python
 import numpy as np
 import eeg_leakguard as lg
 
-# 1. Split integrity: subject/session/block hierarchy & temporal gap
+rng = np.random.default_rng(42)
+
+# Synthetic 100-window EEG metadata (50%-overlapping 4 s sliding windows)
+splits = np.array(["train"] * 60 + ["val"] * 20 + ["test"] * 20)
+subjects = np.array([f"sub-{i // 10:02d}" for i in range(100)])
+sessions = np.full(100, "ses-01")
+blocks = np.full(100, "run-01")
+starts = np.arange(100, dtype=float) * 2.0
+ends = starts + 4.0
+labels = rng.integers(0, 2, size=100)
+features = rng.normal(0.0, 1.0, size=(100, 16))
+
+# Plant cross-split subject + window-overlap leakage
+subjects[-1], starts[-1], ends[-1] = "sub-00", 2.0, 6.0
+
+# 1. Split integrity: BIDS-safe subject/session/block hierarchy & temporal gap
 split_res = lg.audit_splits(
-    splits=split_labels,         # e.g., ["train", "val", "test", ...]
-    subjects=subject_ids,        # BIDS-safe scoping prevents cross-subject ses-01 collisions
-    sessions=session_ids,
-    blocks=block_ids,
-    timestamps=epoch_onsets_sec,
-    labels=y,
+    splits=splits,
+    subjects=subjects,
+    sessions=sessions,
+    blocks=blocks,
+    timestamps=starts,
+    labels=labels,
     min_temporal_gap=5.0,
 )
 
 # 2. Sliding-window overlap, guard bands, exact hashes & near-duplicates
 overlap_res = lg.audit_overlap(
-    splits=split_labels,
-    starts=window_starts_sec,
-    ends=window_ends_sec,
-    groups=recording_ids,
+    splits=splits,
+    starts=starts,
+    ends=ends,
+    groups=[f"{s}/{se}/{b}" for s, se, b in zip(subjects, sessions, blocks)],
     guard_band=2.0,
-    windows=epoch_arrays,        # shape (N, ...)
-    metric="cosine",             # or "pearson"
+    windows=features,
+    metric="pearson",        # or "cosine"
     threshold=0.99,
 )
 
 # Optional guard-band sensitivity curve
 curve = lg.audit_guard_band_curve(
-    starts=window_starts_sec,
-    ends=window_ends_sec,
-    splits=split_labels,
-    guard_bands=[0.0, 2.0, 5.0, 10.0, 20.0, 30.0],
-    groups=recording_ids,
+    starts=starts,
+    ends=ends,
+    splits=splits,
+    guard_bands=[0.0, 2.0, 5.0, 10.0],
+    groups=[f"{s}/{se}/{b}" for s, se, b in zip(subjects, sessions, blocks)],
     eval_split="test",
-    y_true=y_true,
-    y_pred=y_pred,
+    y_true=labels,
+    y_pred=labels,           # replace with real model predictions
 )
 
 # 3. Subject-aware calibration + strictly validation-only temperature scaling
 cal_res = lg.audit_calibration(
-    y_true=y_test,
-    logits=logits_test,
-    subjects=subjects_test,
-    val_logits=logits_val,       # TemperatureScaler fits strictly on validation data
-    val_y_true=y_val,
-    n_bins=15,
+    y_true=rng.integers(0, 3, size=200),
+    logits=rng.normal(0.0, 2.0, size=(200, 3)),
+    subjects=np.repeat([f"sub-{i:02d}" for i in range(4)], [140, 20, 20, 20]),
+    val_logits=rng.normal(0.0, 2.0, size=(100, 3)),  # fit_split="val" strictly
+    val_y_true=rng.integers(0, 3, size=100),
+    n_bins=10,
     binning_strategy="uniform",  # or "quantile"
     max_pooled_macro_gap=0.05,
 )
 
 # 4. Train-only OOD detection (safe for high-dimensional p > n embeddings)
+X_train = rng.normal(0.0, 1.0, size=(40, 64))
+y_train = np.arange(40) % 2
 ood_res = lg.audit_ood(
     method="mahalanobis",            # "msp", "mahalanobis", or "knn"
-    X_train=emb_train,
+    X_train=X_train,
     y_train=y_train,
-    X_id_test=emb_id_test,
-    X_ood_test=emb_ood_test,
+    X_id_test=rng.normal(0.0, 1.0, size=(30, 64)),
+    X_ood_test=rng.normal(0.8, 1.5, size=(30, 64)),
     covariance_method="ledoit_wolf", # or "ridge"
     class_conditional=True,
 )
@@ -88,8 +103,8 @@ ood_res = lg.audit_ood(
 # Assemble a versioned RFC-8259 JSON report with deterministic SHA-256 fingerprints
 report = lg.AuditReport(
     input_fingerprints=[
-        lg.fingerprint_array(epoch_arrays, name="epoch_windows"),
-        lg.fingerprint_array(emb_train, name="train_embeddings"),
+        lg.fingerprint_array(features, name="epoch_features"),
+        lg.fingerprint_array(X_train, name="train_embeddings"),
     ],
     splits=split_res,
     overlap=overlap_res,
@@ -100,6 +115,8 @@ report = lg.AuditReport(
 report.write_json("audit_report.json")
 print("Status:", report.status.value, "Exit code:", int(report.exit_code))
 ```
+
+For a complete DSP-sound synthetic benchmark demonstrating all four failure modes end-to-end (including a real closed-form ridge classifier and 3-panel plot), see [`experiments/run_biosignal_audit_demo.py`](../experiments/run_biosignal_audit_demo.py) and [`experiments/README.md`](../experiments/README.md).
 
 ## CLI `audit-all` CI Gate
 
@@ -118,7 +135,7 @@ Create `audit_config.json`:
     "metadata": "windows.csv",
     "windows": "epochs.npz",
     "guard_band": 2.0,
-    "metric": "cosine",
+    "metric": "pearson",
     "threshold": 0.99
   },
   "calibration": {
@@ -149,11 +166,11 @@ Individual subcommands are also available: `audit-splits`, `audit-overlap`, `aud
 Optional libraries are imported strictly inside adapter calls so core imports stay lightweight.
 
 ```python
-# scikit-learn cross-validation splitters
+# scikit-learn cross-validation splitters (requires .[sklearn])
 folds = lg.from_sklearn_cv(splitter, X, y=y, groups=subjects)
 cv_res = lg.audit_cv_splits(folds, subjects=subjects, labels=y)
 
-# MNE-Python Epochs metadata (+ optional waveform extraction)
+# MNE-Python Epochs metadata (requires .[mne])
 payload = lg.from_mne_epochs(
     epochs,
     subject_col="subject",
@@ -171,24 +188,19 @@ split_res = lg.audit_splits(
     labels=payload["labels"],
 )
 
-# PyTorch logits / labels (detached on CPU as float64 / int64 NumPy arrays)
+# PyTorch logits / labels (requires .[torch]; detached on CPU as float64 / int64)
 logits_np, y_np = lg.from_torch_logits(logits_tensor, y_true=targets_tensor)
 ```
 
 ## Auditing Public OpenNeuro `CC0` Datasets
 
-Two public `CC0` EEG-BIDS benchmarks are supported as reference integration targets (never bundled in this repository):
+Two public `CC0` EEG-BIDS datasets are supported as reference integration targets (never bundled in this repository; empirical benchmarks are planned for `v0.2.0`):
 
 1. **OpenNeuro `ds003969`** — *Meditation vs thinking task* (Delorme & Braboszcz, `doi:10.18112/openneuro.ds003969.v1.0.0`, `CC0`).
 2. **OpenNeuro `ds004504`** — *AD/FTD/Healthy resting-state EEG* (Miltiadous et al., DataCite-resolved `doi:10.18112/openneuro.ds004504.v1.0.8`, `CC0`; snapshot `1.0.9` is published on OpenNeuro).
 
-Typical workflow after downloading either dataset locally with `openneuro-py` or `datalad`:
-
-1. Load BIDS recordings into `MNE-Python` (`mne_bids.read_raw_bids`) and attach `subject`, `session`, `block`, and `split` columns to `epochs.metadata`.
-2. Call `lg.from_mne_epochs(epochs, extract_data=False)` to audit splits and window intervals without duplicating raw arrays, or export a lightweight CSV/TSV (`split,subject,session,block,start,end,label`) and run:
+After downloading locally and exporting a lightweight metadata table (`split,subject,session,block,start,end,label`), run:
 
 ```bash
 eeg-leakguard audit-splits --input ds004504_epochs_meta.csv --min-temporal-gap 5.0 --out ds004504_report.json
 ```
-
-See [`experiments/README.md`](../experiments/README.md) for the runnable synthetic benchmark (`SYNTHETIC_EEG_BENCHMARK_DEMO`) included in this repository.

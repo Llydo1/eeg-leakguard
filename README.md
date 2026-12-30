@@ -4,20 +4,38 @@
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25790368.svg)](https://doi.org/10.5281/zenodo.25790368)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Lightweight, framework-agnostic auditing for biosignal machine learning pipelines (EEG, ECG, and other subject/session-structured physiological time series).
+Lightweight, framework-agnostic auditing for biosignal machine learning pipelines (EEG, ECG, and other subject/session-structured physiological time series). Core runtime depends strictly on **`numpy`**, **`scipy`**, and the Python standard library (`>=3.10`).
 
-`eeg-leakguard` checks the four failure modes that most frequently inflate reported performance or hide deployment risk in biosignal ML:
+![eeg-leakguard synthetic EEG audit overview: guard-band sensitivity, subject-level vs pooled calibration, and high-dimensional OOD comparison](docs/assets/audit_overview.png)
 
-1. **Split Integrity (`splits`)** — Detects subject, session, block/recording, and temporal-gap leakage across train/val/test partitions and cross-validation folds, along with single-class splits and severe class imbalance.
-2. **Window Overlap & Near-Duplicates (`overlap`)** — Detects cross-split sliding-window interval overlaps, adjacent-epoch guard-band violations (within-recording temporal autocorrelation leakage), exact content-hash collisions, cosine/Pearson near-duplicates, and guard-band sensitivity curves.
-3. **Subject-Aware Calibration (`calibration`)** — Computes **subject-macro ECE** (`subject_macro_ece`, `subject_ece_std`, per-subject breakdown) alongside **pooled ECE**, multi-class Brier score, NLL, reliability bins, pooled-vs-macro divergence flags, and fit-on-validation-only temperature scaling.
-4. **Out-of-Distribution Detection (`ood`)** — Evaluates strictly train-only fitted OOD detectors — Maximum Softmax Probability (`MSP`), Regularized Mahalanobis distance (analytical Ledoit-Wolf shrinkage and ridge, safe for `p > n`), and kNN distance (`L2` / `cosine`) — with exact `AUROC`, `AUPRC`, and `FPR@95TPR`.
+*Generated from [`experiments/sample_audit_report.json`](experiments/sample_audit_report.json) (`data_source = "SYNTHETIC_EEG_BENCHMARK_DEMO"`, seed `42`, `128 Hz` unaliased synthetic EEG; reproduce with the demo command below).*
 
-## Design Principles
+## Why `eeg-leakguard`?
 
-- **Minimal core dependencies**: Core runtime requires **only `numpy` and `scipy`** (plus the Python standard library). Optional adapters for `scikit-learn`, `MNE-Python`, and `PyTorch` are strictly lazy-loaded extras.
-- **Zero test contamination**: Temperature scaling fits strictly on validation splits (`fit_split="val"`); OOD statistics fit strictly on training splits (`fit_split="train"`).
-- **Auditable, CI-ready output**: Every audit produces a versioned, RFC-8259-compliant `audit_report.json` with deterministic SHA-256 input fingerprints and well-defined exit codes (`0` clean, `2` leakage detected, `3` quality threshold failed, `4` input validation error).
+Standard ML tooling catches only part of what silently invalidates biosignal evaluations:
+
+| Capability | `sklearn` `GroupKFold` | `MNE-Python` | `eeg-leakguard` |
+| --- | :---: | :---: | :---: |
+| Hierarchical subject / session / block & temporal-gap leakage audit | Splits only (no audit) | No | Yes (BIDS-safe scoping) |
+| Sliding-window overlap, guard-band curve & hash/near-duplicate detection | No | No | Yes (`O(N log N + V)`) |
+| Subject-macro vs pooled ECE + val-only temperature scaling | No | No | Yes (`fit_split="val"`) |
+| Train-only `p > n` OOD detection (Ledoit-Wolf Maha, MSP, kNN) | No | No | Yes (`fit_split="train"`) |
+| Versioned RFC-8259 JSON report + CI exit codes (`0/2/3/4`) | No | No | Yes (SHA-256 fingerprinted) |
+
+## Audit Pipeline Architecture
+
+```mermaid
+flowchart LR
+    A["EEG / ECG Pipeline Outputs<br/>(splits, windows, logits, embeddings)"] --> B["1. splits<br/>Subject/Session/Block/Gap"]
+    A --> C["2. overlap<br/>Interval/Guard-Band/Duplicates"]
+    A --> D["3. calibration<br/>Subject-Macro ECE & Val Temp Scale"]
+    A --> E["4. ood<br/>MSP / Ledoit-Wolf Maha / kNN"]
+    B --> F["AuditReport<br/>(audit_report.json + SHA-256)"]
+    C --> F
+    D --> F
+    E --> F
+    F --> G["CI Exit Code<br/>0 OK | 2 Leak | 3 Quality | 4 Input"]
+```
 
 ## Installation
 
@@ -25,102 +43,110 @@ Lightweight, framework-agnostic auditing for biosignal machine learning pipeline
 # Core library + CLI directly from GitHub release v0.1.0 (NumPy + SciPy only)
 pip install "git+https://github.com/Llydo1/eeg-leakguard.git@v0.1.0"
 
-# Or clone and install with optional framework adapters
+# Or clone locally with optional lazy-imported framework adapters
 git clone https://github.com/Llydo1/eeg-leakguard.git
 cd eeg-leakguard
 pip install -e .
-pip install -e ".[sklearn]"   # or .[mne], .[torch], .[all]
+pip install -e ".[sklearn]"   # or .[mne], .[torch], .[all], .[dev]
 ```
 
-For local development from source:
-
-```bash
-pip install -e ".[dev]"
-```
-
-## Planned Python API Quickstart
-
-> **Status**: Stage 0 architecture, versioned report schema, and API specification (`docs/API_SPEC.md`) are finalized; core audit implementations are being built in Stage 1.
+## Quickstart (Copy-Paste Runnable)
 
 ```python
+import numpy as np
 import eeg_leakguard as lg
 
-# 1. Audit subject / session / block / temporal-gap split integrity
-split_res = lg.audit_splits(
-    splits=split_labels,
-    subjects=subject_ids,
-    sessions=session_ids,
-    blocks=block_ids,
-    timestamps=epoch_onsets_sec,
-    labels=y,
-    min_temporal_gap=5.0,
-)
+rng = np.random.default_rng(42)
+splits = np.array(["train"] * 60 + ["val"] * 20 + ["test"] * 20)
+subjects = np.array([f"sub-{i // 10:02d}" for i in range(100)])
+starts = np.arange(100, dtype=float) * 2.0
+ends = starts + 4.0
+subjects[-1], starts[-1], ends[-1] = "sub-00", 2.0, 6.0  # planted leak
 
-# 2. Audit sliding-window interval overlap, guard bands, and near-duplicates
-overlap_res = lg.audit_overlap(
-    splits=split_labels,
-    starts=window_starts_sec,
-    ends=window_ends_sec,
-    groups=recording_ids,
-    guard_band=2.0,
-    windows=epoch_arrays,
-    metric="cosine",
-    threshold=0.99,
+sp = lg.audit_splits(splits=splits, subjects=subjects, timestamps=starts, min_temporal_gap=5.0)
+ov = lg.audit_overlap(splits=splits, starts=starts, ends=ends, groups=subjects, guard_band=2.0)
+cal = lg.audit_calibration(
+    y_true=rng.integers(0, 3, 200),
+    logits=rng.normal(0.0, 2.0, (200, 3)),
+    subjects=np.repeat([f"sub-{i}" for i in range(4)], [140, 20, 20, 20]),
+    val_logits=rng.normal(0.0, 2.0, (100, 3)),
+    val_y_true=rng.integers(0, 3, 100),
+    n_bins=10,
 )
-
-# 3. Audit subject-macro vs pooled calibration (+ val-only temperature scaling)
-cal_res = lg.audit_calibration(
-    y_true=y_test,
-    logits=logits_test,
-    subjects=subjects_test,
-    val_logits=logits_val,
-    val_y_true=y_val,
-    max_pooled_macro_gap=0.05,
-)
-
-# 4. Audit train-only OOD detection (Ledoit-Wolf Mahalanobis, MSP, or kNN)
-ood_res = lg.audit_ood(
+ood = lg.audit_ood(
     method="mahalanobis",
-    X_train=emb_train,
-    y_train=y_train,
-    X_id_test=emb_id_test,
-    X_ood_test=emb_ood_test,
+    X_train=rng.normal(0.0, 1.0, (40, 64)),
+    X_id_test=rng.normal(0.0, 1.0, (30, 64)),
+    X_ood_test=rng.normal(0.8, 1.5, (30, 64)),
     covariance_method="ledoit_wolf",
 )
-
-# Assemble a versioned, RFC-8259-strict JSON audit report
-report = lg.AuditReport(
-    splits=split_res,
-    overlap=overlap_res,
-    calibration=cal_res,
-    ood=ood_res,
-).finalize()
-report.write_json("audit_report.json")
+report = lg.AuditReport(splits=sp, overlap=ov, calibration=cal, ood=ood).finalize()
+print(f"status={report.status.value} exit_code={int(report.exit_code)}")
+print(f"subject_overlaps={sp.subject_overlaps}")
+print(f"interval_overlaps={ov.cross_split_interval_overlaps} guard_violations={ov.guard_band_violations}")
+print(f"pooled_ece={cal.pooled_ece:.3f} macro_ece={cal.subject_macro_ece:.3f} T*={cal.temperature_scaling.temperature:.3f}")
+print(f"ood_auroc={ood.auroc:.3f} fpr95={ood.fpr_at_95_tpr:.3f} shrink={ood.shrinkage_alpha:.3f}")
 ```
 
-## Planned CLI Usage
+Expected output:
+
+```text
+status=fail exit_code=2
+subject_overlaps={'train__test': ['sub-00']}
+interval_overlaps=3 guard_violations=1
+pooled_ece=0.443 macro_ece=0.453 T*=16.522
+ood_auroc=1.000 fpr95=0.000 shrink=0.975
+```
+
+Run the full reproducible synthetic EEG demo (and inspect its summary table):
 
 ```bash
-eeg-leakguard audit-splits --input metadata.csv --min-temporal-gap 5.0 --out report.json
-eeg-leakguard audit-overlap --metadata windows.csv --windows epochs.npz --guard-band 2.0 --out report.json
-eeg-leakguard audit-calibration --input test_preds.npz --val-input val_preds.npz --out report.json
-eeg-leakguard audit-ood --input embeddings.npz --method mahalanobis --out report.json
-eeg-leakguard audit-all --config audit_config.json --strict --out audit_report.json
+python experiments/run_biosignal_audit_demo.py --seed 42 --out experiments/sample_audit_report.json --summary-out experiments/sample_audit_summary.md
+```
+
+## GitHub Actions CI Gate
+
+```yaml
+- name: Audit biosignal ML pipeline
+  run: |
+    eeg-leakguard audit-all \
+      --config audit_config.json \
+      --strict \
+      --out audit_report.json
+  # Fails CI automatically: 0 OK | 2 leakage | 3 quality | 4 input error
 ```
 
 ### Exit Codes
 
 | Code | Name | Meaning |
 | --- | --- | --- |
-| `0` | `OK` | Audit completed cleanly (no errors; warnings allowed unless `--strict`) |
+| `0` | `OK` | Audit completed cleanly (warnings permitted unless `--strict`) |
 | `1` | `RUNTIME_ERROR` | Unexpected runtime or I/O error |
 | `2` | `LEAKAGE_DETECTED` | Split, temporal-gap, window-overlap, guard-band, or duplicate leakage detected |
 | `3` | `QUALITY_THRESHOLD_FAILED` | Calibration or OOD quality threshold failed (no leakage detected) |
 | `4` | `INPUT_VALIDATION_ERROR` | Invalid input files, shapes, dtypes, or configuration |
 
-## Documentation
+## Current Limitations & Scope
 
-- [API & Mathematical Specification](docs/API_SPEC.md)
+- `v0.1.0` audits **exported** splits, window intervals/features, predictions/logits, and embeddings. It does **not** yet intercept in-pipeline preprocessing fit steps (e.g., ICA, CSP, z-score scalers, or artifact rejection fitted before splitting).
+- Included benchmark figures and reports use deterministic synthetic EEG data (`SYNTHETIC_EEG_BENCHMARK_DEMO`); empirical validation on public `CC0` OpenNeuro datasets (`ds003969`, `ds004504`) is planned for `v0.2.0`.
+
+## Documentation Map
+
+- [Documentation Index](docs/README.md) — role-based entry point
+- [Quickstart Guide](docs/quickstart.md) — Python API, CLI `audit-all`, and lazy adapters (`sklearn`, `MNE-Python`, `PyTorch`)
+- [Reproducible Demo (`experiments/`)](experiments/README.md) — setup, real stdout snippet, and measured results
+- [Sample Audit Summary](experiments/sample_audit_summary.md) — compact summary of [`sample_audit_report.json`](experiments/sample_audit_report.json)
+- [API & Mathematical Specification](docs/API_SPEC.md) — formulas, signatures, CLI formats, and edge-case policy
+- [AI Usage Disclosure](docs/ai_disclosure.md) — transparent AI assistance and human verification record
+- [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) · [Citation (`CITATION.cff`)](CITATION.cff)
+
+## Citation
+
+If you use `eeg-leakguard` in research or software, please cite it via [`CITATION.cff`](CITATION.cff):
+
+- **Concept DOI** (always resolves to the latest version): [`10.5281/zenodo.25790368`](https://doi.org/10.5281/zenodo.25790368)
+- **`v0.1.0` Version DOI** (this exact release): [`10.5281/zenodo.25790369`](https://doi.org/10.5281/zenodo.25790369)
 
 ## License
 
