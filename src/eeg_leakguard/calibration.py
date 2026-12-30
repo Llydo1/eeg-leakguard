@@ -356,6 +356,7 @@ def compute_subject_ece(
     probs: ArrayLike,
     subjects: ArrayLike,
     *,
+    logits: ArrayLike | None = None,
     n_bins: int = 15,
     strategy: Literal["uniform", "quantile"] = "uniform",
     min_samples_per_subject: int = 1,
@@ -370,6 +371,10 @@ def compute_subject_ece(
         Predicted probabilities of shape ``(N, C)`` or ``(N,)``.
     subjects : ArrayLike
         1D subject identifiers of shape ``(N,)``.
+    logits : ArrayLike | None, optional
+        Optional raw logits of shape ``(N, C)`` or ``(N,)``. When provided,
+        per-subject NLL is computed directly via exact log-softmax matching
+        :class:`TemperatureScaler`.
     n_bins : int, default=15
         Number of confidence bins per subject.
     strategy : {"uniform", "quantile"}, default="uniform"
@@ -383,6 +388,7 @@ def compute_subject_ece(
     dict[str, Any]
         Dictionary containing ``subject_macro_ece``, ``subject_ece_std``
         (population std, ``ddof=0``), ``subject_ece_min``, ``subject_ece_max``,
+        ``subject_macro_brier``, ``subject_macro_nll``,
         ``n_subjects_evaluated``, ``excluded_subjects``, and ``per_subject_ece``.
     """
     n_bins_int = _validate_positive_int(n_bins, name="n_bins", minimum=1)
@@ -393,6 +399,13 @@ def compute_subject_ece(
         raise ValueError(f"strategy must be 'uniform' or 'quantile', got {strategy!r}.")
 
     probs_2d = _validate_and_promote_probs(probs, name="probs")
+    logits_2d: np.ndarray | None = None
+    if logits is not None:
+        logits_2d = _validate_and_promote_logits(logits, name="logits")
+        if logits_2d.shape != probs_2d.shape:
+            raise ValueError(
+                f"logits shape {logits_2d.shape} does not match probs shape {probs_2d.shape}."
+            )
     y = _validate_y_true(y_true, n_classes=probs_2d.shape[1], name="y_true")
     if y.shape[0] != probs_2d.shape[0]:
         raise ValueError(
@@ -417,6 +430,12 @@ def compute_subject_ece(
         y_s = y[idxs]
         p_s = probs_2d[idxs]
         ece_s, _ = compute_ece(y_s, p_s, n_bins=n_bins_int, strategy=strategy)
+        brier_s = _compute_brier_score(y_s, p_s)
+        nll_s = (
+            _compute_nll_from_logits(y_s, logits_2d[idxs], temperature=1.0)
+            if logits_2d is not None
+            else _compute_nll_from_probs(y_s, p_s)
+        )
         preds_s = np.argmax(p_s, axis=1)
         acc_s = float(np.mean(preds_s == y_s))
         conf_s = float(np.mean(np.max(p_s, axis=1)))
@@ -424,6 +443,8 @@ def compute_subject_ece(
 
         per_subject_ece[subj] = {
             "ece": float(ece_s),
+            "brier_score": float(brier_s),
+            "nll": float(nll_s),
             "n_samples": n_s,
             "n_classes_present": n_classes_present,
             "accuracy": acc_s,
@@ -436,17 +457,25 @@ def compute_subject_ece(
             "subject_ece_std": None,
             "subject_ece_min": None,
             "subject_ece_max": None,
+            "subject_macro_brier": None,
+            "subject_macro_nll": None,
             "n_subjects_evaluated": 0,
             "excluded_subjects": excluded_subjects,
             "per_subject_ece": per_subject_ece,
         }
 
     ece_values = np.asarray([entry["ece"] for entry in per_subject_ece.values()], dtype=np.float64)
+    brier_values = np.asarray(
+        [entry["brier_score"] for entry in per_subject_ece.values()], dtype=np.float64
+    )
+    nll_values = np.asarray([entry["nll"] for entry in per_subject_ece.values()], dtype=np.float64)
     return {
         "subject_macro_ece": float(np.mean(ece_values)),
         "subject_ece_std": float(np.std(ece_values, ddof=0)),
         "subject_ece_min": float(np.min(ece_values)),
         "subject_ece_max": float(np.max(ece_values)),
+        "subject_macro_brier": float(np.mean(brier_values)),
+        "subject_macro_nll": float(np.mean(nll_values)),
         "n_subjects_evaluated": len(per_subject_ece),
         "excluded_subjects": excluded_subjects,
         "per_subject_ece": per_subject_ece,
@@ -608,6 +637,7 @@ def audit_calibration(
     subjects: ArrayLike | None = None,
     val_logits: ArrayLike | None = None,
     val_y_true: ArrayLike | None = None,
+    val_subjects: ArrayLike | None = None,
     n_bins: int = 15,
     binning_strategy: Literal["uniform", "quantile"] = "uniform",
     min_samples_per_subject: int = 1,
@@ -636,6 +666,9 @@ def audit_calibration(
         Validation logits for strictly validation-only temperature scaling.
     val_y_true : ArrayLike | None, optional
         Validation ground-truth integer labels (required when ``val_logits`` is set).
+    val_subjects : ArrayLike | None, optional
+        Optional validation subject identifiers used to verify zero subject
+        overlap between validation (temperature scaling fit) and held-out test sets.
     n_bins : int, default=15
         Number of confidence bins for ECE and reliability diagrams.
     binning_strategy : {"uniform", "quantile"}, default="uniform"
@@ -687,6 +720,7 @@ def audit_calibration(
     logits_2d: np.ndarray | None = (
         None if logits is None else _validate_and_promote_logits(logits, name="logits")
     )
+    use_logits_nll = probs is None and logits_2d is not None
     if probs is not None:
         probs_2d = _validate_and_promote_probs(probs, name="probs")
         if logits_2d is not None and probs_2d.shape != logits_2d.shape:
@@ -708,7 +742,11 @@ def audit_calibration(
         y, probs_2d, n_bins=n_bins_int, strategy=binning_strategy
     )
     brier_score = _compute_brier_score(y, probs_2d)
-    nll = _compute_nll_from_probs(y, probs_2d)
+    if use_logits_nll:
+        assert logits_2d is not None
+        nll = _compute_nll_from_logits(y, logits_2d, temperature=1.0)
+    else:
+        nll = _compute_nll_from_probs(y, probs_2d)
 
     findings: list[Finding] = []
     n_subjects: int | None = None
@@ -716,17 +754,22 @@ def audit_calibration(
     subject_ece_std: float | None = None
     subject_ece_min: float | None = None
     subject_ece_max: float | None = None
+    subject_macro_brier: float | None = None
+    subject_macro_nll: float | None = None
     pooled_vs_macro_gap: float | None = None
     per_subject_ece: dict[str, dict[str, Any]] = {}
     excluded_subjects: list[str] = []
     single_class_subjects: list[str] = []
     n_subjects_evaluated: int | None = None
+    test_subj_list: list[str] | None = None
 
     if subjects is not None:
+        test_subj_list = _validate_subjects(subjects, n_samples=n_samples)
         subj_res = compute_subject_ece(
             y,
             probs_2d,
-            subjects,
+            test_subj_list,
+            logits=logits_2d if use_logits_nll else None,
             n_bins=n_bins_int,
             strategy=binning_strategy,
             min_samples_per_subject=min_samples_int,
@@ -735,6 +778,8 @@ def audit_calibration(
         subject_ece_std = subj_res["subject_ece_std"]
         subject_ece_min = subj_res["subject_ece_min"]
         subject_ece_max = subj_res["subject_ece_max"]
+        subject_macro_brier = subj_res["subject_macro_brier"]
+        subject_macro_nll = subj_res["subject_macro_nll"]
         per_subject_ece = subj_res["per_subject_ece"]
         excluded_subjects = subj_res["excluded_subjects"]
         n_subjects_evaluated = int(subj_res["n_subjects_evaluated"])
@@ -801,7 +846,42 @@ def audit_calibration(
                         },
                     )
                 )
-    elif int(np.unique(y).size) < 2:
+
+            recommended_min = 3 * n_bins_int
+            small_subjects = [
+                subj
+                for subj, stats in per_subject_ece.items()
+                if int(stats["n_samples"]) < recommended_min
+            ]
+            if small_subjects:
+                gap_exceeded = pooled_vs_macro_gap > max_gap_val
+                min_obs = min(int(per_subject_ece[s]["n_samples"]) for s in small_subjects)
+                findings.append(
+                    Finding(
+                        code="CALIBRATION_SMALL_SAMPLE_BIAS",
+                        module="calibration",
+                        severity=Severity.WARNING if gap_exceeded else Severity.INFO,
+                        category="quality" if gap_exceeded else "info",
+                        message=(
+                            f"{len(small_subjects)} evaluated subject(s) have fewer than "
+                            f"3 * n_bins ({recommended_min}) samples (min={min_obs}); "
+                            f"plug-in {n_bins_int}-bin ECE suffers finite-sample upward bias. "
+                            "Inspect subject_macro_brier / subject_macro_nll or raise "
+                            "min_samples_per_subject."
+                        ),
+                        details={
+                            "n_bins": n_bins_int,
+                            "recommended_min_samples": recommended_min,
+                            "min_samples_observed": min_obs,
+                            "min_samples_per_subject": min_samples_int,
+                            "small_subjects": small_subjects,
+                            "subject_macro_brier": subject_macro_brier,
+                            "subject_macro_nll": subject_macro_nll,
+                        },
+                    )
+                )
+
+    if int(np.unique(y).size) < 2:
         findings.append(
             Finding(
                 code="CALIBRATION_SINGLE_CLASS_DATASET",
@@ -838,6 +918,7 @@ def audit_calibration(
             )
 
     temperature_scaling: TemperatureScalingResult | None = None
+    val_subj_list: list[str] | None = None
     if val_logits is not None and val_y_true is not None:
         assert logits_2d is not None
         val_logits_2d = _validate_and_promote_logits(val_logits, name="val_logits")
@@ -852,6 +933,8 @@ def audit_calibration(
                 f"val_y_true length ({val_y.shape[0]}) does not match "
                 f"val_logits rows ({val_logits_2d.shape[0]})."
             )
+        if val_subjects is not None:
+            val_subj_list = _validate_subjects(val_subjects, n_samples=val_y.shape[0])
 
         scaler = TemperatureScaler().fit(val_logits_2d, val_y)
         test_probs_before = _softmax(logits_2d, temperature=1.0)
@@ -863,18 +946,19 @@ def audit_calibration(
         test_ece_after, _ = compute_ece(
             y, test_probs_after, n_bins=n_bins_int, strategy=binning_strategy
         )
-        test_nll_before = _compute_nll_from_probs(y, test_probs_before)
-        test_nll_after = _compute_nll_from_probs(y, test_probs_after)
+        test_nll_before = _compute_nll_from_logits(y, logits_2d, temperature=1.0)
+        test_nll_after = _compute_nll_from_logits(y, logits_2d, temperature=scaler.temperature_)
         test_brier_before = _compute_brier_score(y, test_probs_before)
         test_brier_after = _compute_brier_score(y, test_probs_after)
 
         test_subj_before: float | None = None
         test_subj_after: float | None = None
-        if subjects is not None:
+        if test_subj_list is not None:
             test_subj_before = compute_subject_ece(
                 y,
                 test_probs_before,
-                subjects,
+                test_subj_list,
+                logits=logits_2d,
                 n_bins=n_bins_int,
                 strategy=binning_strategy,
                 min_samples_per_subject=min_samples_int,
@@ -882,7 +966,7 @@ def audit_calibration(
             test_subj_after = compute_subject_ece(
                 y,
                 test_probs_after,
-                subjects,
+                test_subj_list,
                 n_bins=n_bins_int,
                 strategy=binning_strategy,
                 min_samples_per_subject=min_samples_int,
@@ -903,6 +987,29 @@ def audit_calibration(
             test_brier_after=test_brier_after,
             converged=scaler.converged_,
         )
+    elif val_subjects is not None:
+        raw_val_subj = np.asarray(val_subjects)
+        val_subj_list = _validate_subjects(val_subjects, n_samples=int(raw_val_subj.size))
+
+    if test_subj_list is not None and val_subj_list is not None:
+        overlapping = sorted(set(test_subj_list) & set(val_subj_list))
+        if overlapping:
+            findings.append(
+                Finding(
+                    code="CALIBRATION_VAL_TEST_SUBJECT_LEAKAGE",
+                    module="calibration",
+                    severity=Severity.ERROR,
+                    category="leakage",
+                    message=(
+                        f"{len(overlapping)} subject(s) overlap between validation "
+                        f"(temperature scaling fit) and held-out test sets: {overlapping}."
+                    ),
+                    details={
+                        "overlapping_subjects": overlapping,
+                        "n_overlapping": len(overlapping),
+                    },
+                )
+            )
 
     if any(f.severity == Severity.ERROR for f in findings):
         status = AuditStatus.FAIL
@@ -922,6 +1029,8 @@ def audit_calibration(
             f.code == "CALIBRATION_ECE_THRESHOLD_EXCEEDED" for f in findings
         ),
         "n_subjects_evaluated": n_subjects_evaluated,
+        "subject_macro_brier": subject_macro_brier,
+        "subject_macro_nll": subject_macro_nll,
         "excluded_subjects": excluded_subjects,
         "single_class_subjects": single_class_subjects,
         "temperature_scaled": temperature_scaling is not None,

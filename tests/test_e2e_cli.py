@@ -201,12 +201,12 @@ def test_e2e_audit_splits_clean_leaked_temporal_and_strict(
     assert rc_warn == int(ExitCode.OK)
     assert rep_warn.status == AuditStatus.WARN
 
-    # NOTE: per docs/API_SPEC.md §3.2, --strict promotes ANY splits.status=="warn"
-    # to ExitCode.LEAKAGE_DETECTED (2) even when the warning finding has category="quality".
+    # --strict routes findings strictly by category: quality warnings inside splits
+    # (e.g. SPLIT_SINGLE_CLASS / SPLIT_CLASS_IMBALANCE) yield QUALITY_THRESHOLD_FAILED (3).
     proc_strict = _run_subprocess(
         ["audit-splits", "--input", str(imb_csv), "--imbalance-threshold", "5.0", "--strict"]
     )
-    assert proc_strict.returncode == int(ExitCode.LEAKAGE_DETECTED), proc_strict.stderr
+    assert proc_strict.returncode == int(ExitCode.QUALITY_THRESHOLD_FAILED), proc_strict.stderr
     rep_strict = _assert_strict_rfc8259_and_no_abs_paths(proc_strict.stdout, tmp_path)
     assert rep_strict.status == AuditStatus.FAIL
     assert rep_strict.splits is not None

@@ -463,7 +463,7 @@ def test_audit_calibration_formats_quality_and_strict_mode(
         n_classes=2,
         findings=[
             Finding(
-                code="CALIBRATION_ECE_EXCEEDS_MAX",
+                code="CALIBRATION_ECE_THRESHOLD_EXCEEDED",
                 module="calibration",
                 severity=Severity.ERROR,
                 category="quality",
@@ -645,7 +645,7 @@ def test_audit_all_config_relative_paths_overrides_and_precedence(
             method="knn",
             findings=[
                 Finding(
-                    code="OOD_AUROC_BELOW_MIN",
+                    code="OOD_AUROC_BELOW_THRESHOLD",
                     module="ood",
                     severity=Severity.ERROR,
                     category="quality",

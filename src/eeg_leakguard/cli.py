@@ -56,9 +56,13 @@ _VALID_SPLITS_CFG_KEYS = frozenset(
         "imbalance_threshold",
         "imbalance_ratio_threshold",
         "allow_subject_overlap",
+        "allow_session_overlap",
+        "allow_block_overlap",
         "require_subject_disjoint",
         "require_session_disjoint",
         "require_block_disjoint",
+        "require_causal_order",
+        "causal_split_order",
     }
 )
 _VALID_OVERLAP_CFG_KEYS = frozenset(
@@ -109,14 +113,26 @@ _VALID_OOD_CFG_KEYS = frozenset(
         "k",
         "knn_metric",
         "knn_normalize",
+        "no_knn_normalize",
         "min_auroc",
         "max_fpr95",
     }
 )
 
 
+class _CLIUsageError(ValueError):
+    """Raised by :class:`_CLIArgumentParser` on argument parsing errors."""
+
+
+class _CLIArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser subclass converting usage exit(2) into structured validation error."""
+
+    def error(self, message: str) -> None:  # type: ignore[override]
+        raise _CLIUsageError(message)
+
+
 def _add_common_output_args(parser: argparse.ArgumentParser) -> None:
-    """Attach shared ``--strict`` and ``--out`` options to a subcommand parser."""
+    """Attach shared ``--strict``, ``--out``, ``--format``, and ``--summary`` options."""
     parser.add_argument(
         "--strict",
         action="store_true",
@@ -126,7 +142,18 @@ def _add_common_output_args(parser: argparse.ArgumentParser) -> None:
         "--out",
         type=str,
         default=None,
-        help="Path to write audit_report.json (UTF-8). Prints JSON to stdout if omitted.",
+        help="Path to write audit_report.json (UTF-8). Always writes strict RFC-8259 JSON.",
+    )
+    parser.add_argument(
+        "--format",
+        choices=("json", "text", "markdown"),
+        default="json",
+        help="Output format for stdout (default: json). --out always writes strict JSON.",
+    )
+    parser.add_argument(
+        "--summary",
+        action="store_true",
+        help="Print a concise human-readable summary to stdout (even when --out is set).",
     )
 
 
@@ -140,7 +167,7 @@ def build_parser() -> argparse.ArgumentParser:
         ``audit-overlap``, ``audit-calibration``, ``audit-ood``, and
         ``audit-all``.
     """
-    parser = argparse.ArgumentParser(
+    parser = _CLIArgumentParser(
         prog="eeg-leakguard",
         description=(
             "Audit biosignal ML pipelines for split leakage, sliding-window overlap, "
@@ -159,7 +186,9 @@ def build_parser() -> argparse.ArgumentParser:
         "audit-splits",
         help="Audit subject, session, block, and temporal-gap split integrity.",
     )
-    p_splits.add_argument("--input", required=True, help="Path to CSV, JSON, or NPZ metadata file.")
+    p_splits.add_argument(
+        "--input", required=True, help="Path to CSV, TSV, JSON, or NPZ metadata file."
+    )
     p_splits.add_argument("--split-col", default="split", help="Split column/key name.")
     p_splits.add_argument("--subject-col", default="subject", help="Subject column/key name.")
     p_splits.add_argument("--session-col", default="session", help="Session column/key name.")
@@ -182,6 +211,21 @@ def build_parser() -> argparse.ArgumentParser:
         "--allow-subject-overlap",
         action="store_true",
         help="Downgrade cross-split subject overlap to WARNING (explicit within-subject protocol).",
+    )
+    p_splits.add_argument(
+        "--allow-session-overlap",
+        action="store_true",
+        help="Downgrade cross-split session overlap to WARNING.",
+    )
+    p_splits.add_argument(
+        "--allow-block-overlap",
+        action="store_true",
+        help="Downgrade cross-split block/recording overlap to WARNING.",
+    )
+    p_splits.add_argument(
+        "--require-causal-order",
+        action="store_true",
+        help="Enforce chronological train -> val -> test ordering within each temporal group.",
     )
     _add_common_output_args(p_splits)
 
@@ -266,6 +310,12 @@ def build_parser() -> argparse.ArgumentParser:
         default="uniform",
         help="ECE binning strategy.",
     )
+    p_cal.add_argument(
+        "--min-samples-per-subject",
+        type=int,
+        default=1,
+        help="Minimum samples required for a subject to be included in subject-macro ECE.",
+    )
     p_cal.add_argument("--max-ece", type=float, default=None, help="Optional maximum allowed ECE.")
     p_cal.add_argument(
         "--max-pooled-macro-gap",
@@ -311,6 +361,11 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("l2", "cosine"),
         default="l2",
         help="Distance metric for kNN scorer.",
+    )
+    p_ood.add_argument(
+        "--no-knn-normalize",
+        action="store_true",
+        help="Disable L2 row normalization for kNN L2 scoring.",
     )
     p_ood.add_argument(
         "--min-auroc", type=float, default=None, help="Optional minimum AUROC threshold."
@@ -427,35 +482,36 @@ def _load_npz(path: Path) -> dict[str, np.ndarray]:
         ) from exc
 
 
-def _load_csv_columns(path: Path) -> dict[str, list[str]]:
-    """Load a UTF-8 CSV file into a column dictionary with strict row-width checks."""
+def _load_csv_columns(path: Path, *, delimiter: str = ",") -> dict[str, list[str]]:
+    """Load a UTF-8 delimited (CSV/TSV) file into a column dict with strict row-width checks."""
     _require_file(path)
+    kind = "TSV" if delimiter == "\t" else "CSV"
     try:
         with path.open("r", encoding="utf-8-sig", newline="") as handle:
-            reader = csv.DictReader(handle)
+            reader = csv.DictReader(handle, delimiter=delimiter)
             if not reader.fieldnames:
-                raise ValueError(f"CSV file {path.name!r} is missing a header row.")
+                raise ValueError(f"{kind} file {path.name!r} is missing a header row.")
             fieldnames = list(reader.fieldnames)
             if any(name is None or name == "" for name in fieldnames):
-                raise ValueError(f"CSV file {path.name!r} contains an empty column header.")
+                raise ValueError(f"{kind} file {path.name!r} contains an empty column header.")
             if len(set(fieldnames)) != len(fieldnames):
-                raise ValueError(f"CSV file {path.name!r} contains duplicate column headers.")
+                raise ValueError(f"{kind} file {path.name!r} contains duplicate column headers.")
 
             columns: dict[str, list[str]] = {name: [] for name in fieldnames}
             n_rows = 0
             for row_idx, row in enumerate(reader, start=1):
                 if None in row or any(val is None for val in row.values()):
                     raise ValueError(
-                        f"Malformed CSV row {row_idx} in {path.name!r}: mismatched column count."
+                        f"Malformed {kind} row {row_idx} in {path.name!r}: mismatched column count."
                     )
                 for name in fieldnames:
                     columns[name].append(row[name])
                 n_rows += 1
     except UnicodeDecodeError as exc:
-        raise ValueError(f"CSV file {path.name!r} is not valid UTF-8.") from exc
+        raise ValueError(f"{kind} file {path.name!r} is not valid UTF-8.") from exc
 
     if n_rows == 0:
-        raise ValueError(f"CSV file {path.name!r} contains no data rows.")
+        raise ValueError(f"{kind} file {path.name!r} contains no data rows.")
     return columns
 
 
@@ -522,16 +578,19 @@ def _load_json_columns(path: Path) -> dict[str, list[Any]]:
 
 
 def _load_tabular(path: Path) -> tuple[str, dict[str, Any]]:
-    """Load CSV, JSON, or NPZ tabular data keyed by column/array name."""
+    """Load CSV, TSV, JSON, or NPZ tabular data keyed by column/array name."""
     suffix = path.suffix.lower()
     if suffix == ".csv":
-        return "csv", _load_csv_columns(path)
+        return "csv", _load_csv_columns(path, delimiter=",")
+    if suffix == ".tsv":
+        return "tsv", _load_csv_columns(path, delimiter="\t")
     if suffix == ".json":
         return "json", _load_json_columns(path)
     if suffix == ".npz":
         return "npz", _load_npz(path)
     raise ValueError(
-        f"Unsupported file format {suffix!r} for {path.name!r}; expected .csv, .json, or .npz."
+        f"Unsupported file format {suffix!r} for {path.name!r}; "
+        "expected .csv, .tsv, .json, or .npz."
     )
 
 
@@ -945,6 +1004,16 @@ def _as_optional_float_option(value: Any, *, field_name: str) -> float | None:
     return _as_float_option(value, field_name=field_name)
 
 
+def _require_bool(value: Any, name: str) -> bool:
+    """Strictly validate a boolean configuration option (rejects strings like 'false')."""
+    if not isinstance(value, bool):
+        raise ValueError(
+            f"Option {name!r} must be a boolean (true/false), got {type(value).__name__} "
+            f"({value!r})."
+        )
+    return value
+
+
 def _as_int_option(value: Any, *, field_name: str) -> int:
     """Parse a required integer option, rejecting booleans and floats."""
     if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
@@ -1036,22 +1105,39 @@ def _run_splits(
         }
     )
 
-    if (
-        "allow_subject_overlap" in cfg
-        and "require_subject_disjoint" in cfg
-        and bool(cfg["allow_subject_overlap"]) == bool(cfg["require_subject_disjoint"])
-    ):
-        raise ValueError(
-            "Conflicting config options: 'allow_subject_overlap' "
-            "and 'require_subject_disjoint'."
-        )
-    if "require_subject_disjoint" in cfg:
-        require_subject_disjoint = bool(cfg["require_subject_disjoint"])
-    else:
-        require_subject_disjoint = not bool(cfg.get("allow_subject_overlap", False))
+    def _resolve_disjoint(
+        allow_key: str, require_key: str
+    ) -> bool:
+        has_allow = allow_key in cfg
+        has_req = require_key in cfg
+        allow_val = _require_bool(cfg[allow_key], allow_key) if has_allow else False
+        req_val = _require_bool(cfg[require_key], require_key) if has_req else True
+        if has_allow and has_req and allow_val == req_val:
+            raise ValueError(f"Conflicting config options: {allow_key!r} and {require_key!r}.")
+        return req_val if has_req else (not allow_val)
 
-    require_session_disjoint = bool(cfg.get("require_session_disjoint", True))
-    require_block_disjoint = bool(cfg.get("require_block_disjoint", True))
+    require_subject_disjoint = _resolve_disjoint(
+        "allow_subject_overlap", "require_subject_disjoint"
+    )
+    require_session_disjoint = _resolve_disjoint(
+        "allow_session_overlap", "require_session_disjoint"
+    )
+    require_block_disjoint = _resolve_disjoint(
+        "allow_block_overlap", "require_block_disjoint"
+    )
+    require_causal_order = (
+        _require_bool(cfg["require_causal_order"], "require_causal_order")
+        if "require_causal_order" in cfg
+        else False
+    )
+    raw_causal_order = cfg.get("causal_split_order")
+    if raw_causal_order is None:
+        causal_split_order: tuple[str, ...] = ("train", "val", "test")
+    elif isinstance(raw_causal_order, (list, tuple)):
+        causal_split_order = tuple(str(x) for x in raw_causal_order)
+    else:
+        raise ValueError("Option 'causal_split_order' must be a list of split names.")
+
     min_temporal_gap = _as_optional_float_option(
         cfg.get("min_temporal_gap"), field_name="min_temporal_gap"
     )
@@ -1072,6 +1158,8 @@ def _run_splits(
         require_subject_disjoint=require_subject_disjoint,
         require_session_disjoint=require_session_disjoint,
         require_block_disjoint=require_block_disjoint,
+        require_causal_order=require_causal_order,
+        causal_split_order=causal_split_order,
     )
     echo = {
         "input": input_path.name,
@@ -1080,6 +1168,7 @@ def _run_splits(
         "require_subject_disjoint": require_subject_disjoint,
         "require_session_disjoint": require_session_disjoint,
         "require_block_disjoint": require_block_disjoint,
+        "require_causal_order": require_causal_order,
     }
     return result, echo
 
@@ -1206,16 +1295,15 @@ def _run_overlap(
         {"splits": splits_arr, "starts": starts_arr, "ends": ends_arr, "windows": windows_arr}
     )
 
-    if (
-        "no_exact_hash" in cfg
-        and "check_exact_hash" in cfg
-        and bool(cfg["no_exact_hash"]) == bool(cfg["check_exact_hash"])
-    ):
+    has_no_hash = "no_exact_hash" in cfg
+    has_check_hash = "check_exact_hash" in cfg
+    no_hash_val = _require_bool(cfg["no_exact_hash"], "no_exact_hash") if has_no_hash else False
+    check_hash_val = (
+        _require_bool(cfg["check_exact_hash"], "check_exact_hash") if has_check_hash else True
+    )
+    if has_no_hash and has_check_hash and no_hash_val == check_hash_val:
         raise ValueError("Conflicting config options: 'no_exact_hash' and 'check_exact_hash'.")
-    if "check_exact_hash" in cfg:
-        check_exact_hash = bool(cfg["check_exact_hash"])
-    else:
-        check_exact_hash = not bool(cfg.get("no_exact_hash", False))
+    check_exact_hash = check_hash_val if has_check_hash else (not no_hash_val)
 
     guard_band = _as_float_option(cfg.get("guard_band", 0.0), field_name="guard_band")
     metric = str(cfg.get("metric", "cosine"))
@@ -1309,7 +1397,14 @@ def _run_calibration(
     max_gap = _as_float_option(
         cfg.get("max_pooled_macro_gap", 0.05), field_name="max_pooled_macro_gap"
     )
-    fail_on_gap = bool(cfg.get("fail_on_pooled_macro_gap", cfg.get("fail_on_gap", False)))
+    if "fail_on_pooled_macro_gap" in cfg:
+        fail_on_gap = _require_bool(
+            cfg["fail_on_pooled_macro_gap"], "fail_on_pooled_macro_gap"
+        )
+    elif "fail_on_gap" in cfg:
+        fail_on_gap = _require_bool(cfg["fail_on_gap"], "fail_on_gap")
+    else:
+        fail_on_gap = False
 
     result = audit_calibration(
         y_true=test_bundle["y_true"],
@@ -1389,10 +1484,22 @@ def _run_ood(
     cov_method = str(cfg.get("covariance_method", cfg.get("cov_method", "ledoit_wolf")))
     shrinkage = _as_optional_float_option(cfg.get("shrinkage"), field_name="shrinkage")
     ridge_eps = _as_float_option(cfg.get("ridge_eps", 1e-4), field_name="ridge_eps")
-    class_conditional = bool(cfg.get("class_conditional", True))
+    class_conditional = (
+        _require_bool(cfg["class_conditional"], "class_conditional")
+        if "class_conditional" in cfg
+        else True
+    )
     k = _as_int_option(cfg.get("k", 10), field_name="k")
     knn_metric = str(cfg.get("knn_metric", "l2"))
-    knn_normalize = bool(cfg.get("knn_normalize", True))
+    has_no_norm = "no_knn_normalize" in cfg
+    has_norm = "knn_normalize" in cfg
+    no_norm_val = (
+        _require_bool(cfg["no_knn_normalize"], "no_knn_normalize") if has_no_norm else False
+    )
+    norm_val = _require_bool(cfg["knn_normalize"], "knn_normalize") if has_norm else True
+    if has_no_norm and has_norm and no_norm_val == norm_val:
+        raise ValueError("Conflicting config options: 'no_knn_normalize' and 'knn_normalize'.")
+    knn_normalize = norm_val if has_norm else (not no_norm_val)
     min_auroc = _as_optional_float_option(cfg.get("min_auroc"), field_name="min_auroc")
     max_fpr95 = _as_optional_float_option(cfg.get("max_fpr95"), field_name="max_fpr95")
 
@@ -1585,12 +1692,28 @@ def _execute_audit_all(
     return strict, module_echo
 
 
-def _emit_report(report: AuditReport, out_path: str | None) -> None:
-    """Write ``report`` as UTF-8 RFC-8259 JSON to ``out_path`` or ``sys.stdout``."""
+def _emit_report(
+    report: AuditReport,
+    out_path: str | None,
+    *,
+    output_format: str = "json",
+    show_summary: bool = False,
+) -> None:
+    """Write strict JSON to ``out_path`` (when set) and formatted output/summary to stdout."""
     if out_path is not None:
         report.write_json(out_path, indent=2)
+        if show_summary:
+            summary_fmt = "markdown" if output_format == "markdown" else "text"
+            sys.stdout.write(report.format_summary(summary_fmt) + "\n")
+        elif output_format in ("text", "markdown"):
+            sys.stdout.write(report.format_summary(output_format) + "\n")
     else:
-        sys.stdout.write(report.to_json(indent=2) + "\n")
+        if output_format == "markdown":
+            sys.stdout.write(report.format_summary("markdown") + "\n")
+        elif output_format == "text" or show_summary:
+            sys.stdout.write(report.format_summary("text") + "\n")
+        else:
+            sys.stdout.write(report.to_json(indent=2) + "\n")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -1608,10 +1731,47 @@ def main(argv: Sequence[str] | None = None) -> int:
     """
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     parser = build_parser()
-    args = parser.parse_args(raw_argv)
+    try:
+        args = parser.parse_args(raw_argv)
+    except SystemExit as exc:
+        if exc.code == 0 or exc.code is None:
+            return int(ExitCode.OK)
+        err_report = AuditReport(
+            config={"command": None, "strict": False},
+            findings=[
+                Finding(
+                    code="CLI_INPUT_VALIDATION_ERROR",
+                    module="input",
+                    severity=Severity.ERROR,
+                    category="validation",
+                    message=f"Invalid CLI invocation (exit={exc.code}).",
+                    details={"exception_type": "SystemExit"},
+                )
+            ],
+        ).finalize()
+        sys.stdout.write(err_report.to_json(indent=2) + "\n")
+        return int(ExitCode.INPUT_VALIDATION_ERROR)
+    except _CLIUsageError as exc:
+        err_report = AuditReport(
+            config={"command": None, "strict": False},
+            findings=[
+                Finding(
+                    code="CLI_INPUT_VALIDATION_ERROR",
+                    module="input",
+                    severity=Severity.ERROR,
+                    category="validation",
+                    message=str(exc),
+                    details={"exception_type": "CLIUsageError"},
+                )
+            ],
+        ).finalize()
+        sys.stdout.write(err_report.to_json(indent=2) + "\n")
+        return int(ExitCode.INPUT_VALIDATION_ERROR)
 
     strict = bool(getattr(args, "strict", False))
     out_path: str | None = getattr(args, "out", None)
+    output_format: str = str(getattr(args, "format", "json"))
+    show_summary: bool = bool(getattr(args, "summary", False))
     fingerprints: list[InputFingerprint] = []
     config_echo: dict[str, Any] = {"command": args.command, "strict": strict}
     report = AuditReport(input_fingerprints=fingerprints, config=config_echo)
@@ -1630,6 +1790,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "min_temporal_gap": args.min_temporal_gap,
                     "imbalance_ratio_threshold": args.imbalance_threshold,
                     "allow_subject_overlap": args.allow_subject_overlap,
+                    "allow_session_overlap": args.allow_session_overlap,
+                    "allow_block_overlap": args.allow_block_overlap,
+                    "require_causal_order": args.require_causal_order,
                 },
                 fingerprints=fingerprints,
             )
@@ -1661,6 +1824,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "val_input": args.val_input,
                     "n_bins": args.n_bins,
                     "binning_strategy": args.binning,
+                    "min_samples_per_subject": args.min_samples_per_subject,
                     "max_ece": args.max_ece,
                     "max_pooled_macro_gap": args.max_pooled_macro_gap,
                     "fail_on_pooled_macro_gap": args.fail_on_gap,
@@ -1678,6 +1842,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "ridge_eps": args.ridge_eps,
                     "k": args.k,
                     "knn_metric": args.knn_metric,
+                    "no_knn_normalize": args.no_knn_normalize,
                     "min_auroc": args.min_auroc,
                     "max_fpr95": args.max_fpr95,
                 },
@@ -1722,7 +1887,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     report.finalize(strict=strict)
 
     try:
-        _emit_report(report, out_path)
+        _emit_report(
+            report,
+            out_path,
+            output_format=output_format,
+            show_summary=show_summary,
+        )
     except OSError as exc:
         report.findings.append(
             Finding(

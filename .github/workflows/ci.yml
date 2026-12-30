@@ -15,6 +15,9 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
         python-version: ["3.10", "3.11", "3.12"]
+        include:
+          - os: ubuntu-latest
+            python-version: "3.13"
 
     steps:
       - name: Check out repository
@@ -60,7 +63,7 @@ jobs:
           python -m pip install -e ".[dev]"
 
       - name: Lint with ruff
-        run: ruff check src tests
+        run: ruff check src tests experiments
 
       - name: Build sdist and wheel
         run: python -m build
@@ -72,6 +75,7 @@ jobs:
           /tmp/eeg-leakguard-smoke/bin/pip install --upgrade pip
           /tmp/eeg-leakguard-smoke/bin/pip install dist/*.whl
           /tmp/eeg-leakguard-smoke/bin/eeg-leakguard --version
+          /tmp/eeg-leakguard-smoke/bin/python -m eeg_leakguard --version
           /tmp/eeg-leakguard-smoke/bin/python - <<'PY'
           import json
           import subprocess

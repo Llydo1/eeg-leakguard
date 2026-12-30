@@ -195,14 +195,17 @@ def _score_summary_stats(scores: np.ndarray) -> dict[str, float]:
 
 
 def _maybe_normalize_rows(X: np.ndarray, *, do_normalize: bool) -> tuple[np.ndarray, int]:
-    """Optionally L2-normalize rows while keeping zero-norm rows safely at zero."""
+    """Optionally L2-normalize rows overflow-safely while keeping zero-norm rows at zero."""
     if not do_normalize:
         return X.copy(), 0
-    norms = np.linalg.norm(X, axis=1, keepdims=True)
-    zero_mask = norms[:, 0] == 0.0
+    max_abs = np.max(np.abs(X), axis=1, keepdims=True)
+    zero_mask = max_abs[:, 0] == 0.0
     n_zero = int(np.sum(zero_mask))
+    safe_max = np.where(max_abs > 0.0, max_abs, 1.0)
+    scaled = X / safe_max
+    norms = np.linalg.norm(scaled, axis=1, keepdims=True)
     safe_norms = np.where(norms > 0.0, norms, 1.0)
-    normalized = X / safe_norms
+    normalized = scaled / safe_norms
     return normalized, n_zero
 
 
@@ -416,6 +419,7 @@ class MahalanobisScorer:
         self._cho_factor: tuple[np.ndarray, bool] | None = None
         self._eigh_vecs: np.ndarray | None = None
         self._eigh_inv_vals: np.ndarray | None = None
+        self._scale: float = 1.0
 
     def fit(
         self,
@@ -460,62 +464,113 @@ class MahalanobisScorer:
             means = mu[None, :]
             residuals = X - mu
 
-        # MLE tied sample covariance S = (1 / n) R^T R
-        S = (residuals.T @ residuals) / float(n_train)
-        S = 0.5 * (S + S.T)
-        mu_tr = float(np.trace(S)) / float(p)
+        scale = 1.0
+        solve_jitter = self.ridge_eps
+        x_max_abs = float(np.max(np.abs(X)))
+        res_max_abs = float(np.max(np.abs(residuals)))
 
         if self.covariance_method == "ledoit_wolf":
-            s_frob_sq = float(np.sum(S * S))
-            diff = S.copy()
-            diff.flat[:: p + 1] -= mu_tr
-            delta_sq = float(np.sum(diff * diff))
-
-            if self.shrinkage is not None:
-                alpha = float(self.shrinkage)
-            else:
-                # Analytical Ledoit-Wolf shrinkage toward mu_tr * I_p:
-                # beta^2 = (1 / n^2) sum_i ||R_i R_i^T - S||_F^2
-                #        = (1 / n^2) sum_i ||R_i||_2^4 - (1 / n) ||S||_F^2
-                row_norm_sq = np.sum(residuals * residuals, axis=1)
-                beta_sq = max(
-                    0.0,
-                    float(np.sum(row_norm_sq * row_norm_sq)) / float(n_train * n_train)
-                    - s_frob_sq / float(n_train),
+            # Scale-invariant analytical Ledoit-Wolf shrinkage on dimensionless R / scale.
+            # Prevents underflow on Volt-scale EEG (~1e-6 V) and overflow on huge scales (~1e100).
+            is_zero_var = res_max_abs == 0.0 or (
+                x_max_abs > 0.0 and res_max_abs <= 1e-15 * x_max_abs
+            )
+            if is_zero_var:
+                shrinkage_alpha: float | None = (
+                    float(self.shrinkage) if self.shrinkage is not None else 1.0
                 )
-                if delta_sq <= _LW_DELTA_EPS:
-                    alpha = 1.0
-                else:
-                    alpha = float(np.clip(min(beta_sq, delta_sq) / delta_sq, 0.0, 1.0))
-
-            shrinkage_alpha: float | None = alpha
-            sigma = (1.0 - alpha) * S
-            sigma.flat[:: p + 1] += alpha * mu_tr
-            sigma = 0.5 * (sigma + sigma.T)
-
-            if mu_tr <= _ZERO_VAR_TRACE_EPS:
-                sigma.flat[:: p + 1] += self.ridge_eps
+                scale = 1.0
+                solve_jitter = self.ridge_eps
+                sigma_scaled = np.eye(p, dtype=np.float64) * self.ridge_eps
                 jitter_applied = True
                 warnings_list.append(
                     {
                         "code": "OOD_MAHALANOBIS_JITTER_APPLIED",
                         "message": (
-                            f"Training covariance trace/dim ({mu_tr:.3e}) <= "
+                            f"Training covariance trace/dim (0.000e+00) <= "
                             f"{_ZERO_VAR_TRACE_EPS:.1e} (near-zero-variance features); "
                             f"added ridge_eps={self.ridge_eps:.3e} diagonal jitter."
                         ),
                         "details": {
                             "reason": "zero_variance_features",
-                            "mu_tr": mu_tr,
+                            "mu_tr": 0.0,
                             "ridge_eps": self.ridge_eps,
                         },
                     }
                 )
+            else:
+                scale = res_max_abs
+                r_scaled = residuals / scale
+                s_scaled = (r_scaled.T @ r_scaled) / float(n_train)
+                s_scaled = 0.5 * (s_scaled + s_scaled.T)
+                mu_tr_scaled = float(np.trace(s_scaled)) / float(p)
+                s_frob_sq_scaled = float(np.sum(s_scaled * s_scaled))
+                diff_scaled = s_scaled.copy()
+                diff_scaled.flat[:: p + 1] -= mu_tr_scaled
+                delta_sq_scaled = float(np.sum(diff_scaled * diff_scaled))
+
+                if self.shrinkage is not None:
+                    alpha = float(self.shrinkage)
+                else:
+                    # Analytical Ledoit-Wolf shrinkage toward mu_tr * I_p:
+                    # beta^2 = (1 / n^2) sum_i ||R_i R_i^T - S||_F^2
+                    #        = (1 / n^2) sum_i ||R_i||_2^4 - (1 / n) ||S||_F^2
+                    row_norm_sq_scaled = np.sum(r_scaled * r_scaled, axis=1)
+                    beta_sq_scaled = max(
+                        0.0,
+                        float(np.sum(row_norm_sq_scaled * row_norm_sq_scaled))
+                        / float(n_train * n_train)
+                        - s_frob_sq_scaled / float(n_train),
+                    )
+                    if delta_sq_scaled <= _LW_DELTA_EPS:
+                        alpha = 1.0
+                    else:
+                        alpha = float(
+                            np.clip(
+                                min(beta_sq_scaled, delta_sq_scaled) / delta_sq_scaled,
+                                0.0,
+                                1.0,
+                            )
+                        )
+
+                shrinkage_alpha = alpha
+                sigma_scaled = (1.0 - alpha) * s_scaled
+                sigma_scaled.flat[:: p + 1] += alpha * mu_tr_scaled
+                sigma_scaled = 0.5 * (sigma_scaled + sigma_scaled.T)
+                solve_jitter = self.ridge_eps
         else:
             shrinkage_alpha = None
-            sigma = S.copy()
-            sigma.flat[:: p + 1] += self.ridge_eps
-            sigma = 0.5 * (sigma + sigma.T)
+            # MLE tied sample covariance S = (1 / n) R^T R
+            S = (residuals.T @ residuals) / float(n_train)
+            S = 0.5 * (S + S.T)
+            mu_tr = float(np.trace(S)) / float(p)
+
+            # Scale-safe ridge solve only when mu_tr is tiny and unscaled S + ridge_eps*I would
+            # lose precision; otherwise keep exact S + ridge_eps * I (preserving analytical tests).
+            scale_sq = res_max_abs * res_max_abs if res_max_abs > 0.0 else 1.0
+            use_scaled_ridge = (
+                0.0 < mu_tr < 1e-8
+                and res_max_abs > 0.0
+                and math.isfinite(scale_sq)
+                and scale_sq > 0.0
+                and math.isfinite(self.ridge_eps / scale_sq)
+            )
+            if use_scaled_ridge:
+                scale = res_max_abs
+                r_scaled = residuals / scale
+                s_scaled = (r_scaled.T @ r_scaled) / float(n_train)
+                s_scaled = 0.5 * (s_scaled + s_scaled.T)
+                solve_jitter = self.ridge_eps / scale_sq
+                sigma_scaled = s_scaled.copy()
+                sigma_scaled.flat[:: p + 1] += solve_jitter
+                sigma_scaled = 0.5 * (sigma_scaled + sigma_scaled.T)
+            else:
+                scale = 1.0
+                solve_jitter = self.ridge_eps
+                sigma_scaled = S.copy()
+                sigma_scaled.flat[:: p + 1] += self.ridge_eps
+                sigma_scaled = 0.5 * (sigma_scaled + sigma_scaled.T)
+
             if mu_tr <= _ZERO_VAR_TRACE_EPS:
                 warnings_list.append(
                     {
@@ -532,6 +587,22 @@ class MahalanobisScorer:
                         },
                     }
                 )
+            if mu_tr > 0.0 and self.ridge_eps > 10.0 * mu_tr:
+                warnings_list.append(
+                    {
+                        "code": "OOD_RIDGE_SCALE_MISMATCH",
+                        "message": (
+                            f"ridge_eps ({self.ridge_eps:.3e}) exceeds 10 * mean feature variance "
+                            f"({mu_tr:.3e}); Mahalanobis distances may be severely attenuated "
+                            "(consider covariance_method='ledoit_wolf' or smaller ridge_eps)."
+                        ),
+                        "details": {
+                            "mu_tr": mu_tr,
+                            "ridge_eps": self.ridge_eps,
+                            "ratio": float(self.ridge_eps / mu_tr),
+                        },
+                    }
+                )
 
         # Cholesky factorization with diagonal jitter and eigh eigenvalue-floor fallback
         cho_fac: tuple[np.ndarray, bool] | None = None
@@ -539,12 +610,12 @@ class MahalanobisScorer:
         eigh_inv_vals: np.ndarray | None = None
 
         try:
-            cho_fac = cho_factor(sigma, lower=True, check_finite=False)
+            cho_fac = cho_factor(sigma_scaled, lower=True, check_finite=False)
         except LinAlgError:
             if not jitter_applied:
-                sigma = sigma.copy()
-                sigma.flat[:: p + 1] += self.ridge_eps
-                sigma = 0.5 * (sigma + sigma.T)
+                sigma_scaled = sigma_scaled.copy()
+                sigma_scaled.flat[:: p + 1] += solve_jitter
+                sigma_scaled = 0.5 * (sigma_scaled + sigma_scaled.T)
                 jitter_applied = True
                 warnings_list.append(
                     {
@@ -556,37 +627,48 @@ class MahalanobisScorer:
                         "details": {
                             "reason": "non_spd_covariance",
                             "ridge_eps": self.ridge_eps,
+                            "scale": scale,
                         },
                     }
                 )
             try:
-                cho_fac = cho_factor(sigma, lower=True, check_finite=False)
+                cho_fac = cho_factor(sigma_scaled, lower=True, check_finite=False)
             except LinAlgError:
-                eigvals, eigvecs = np.linalg.eigh(sigma)
+                eigvals, eigvecs = np.linalg.eigh(sigma_scaled)
                 min_eig = float(np.min(eigvals))
-                eigvals_floored = np.maximum(eigvals, self.ridge_eps)
+                eigvals_floored = np.maximum(eigvals, solve_jitter)
                 eigh_vecs = eigvecs
                 eigh_inv_vals = 1.0 / eigvals_floored
-                sigma = (eigvecs * eigvals_floored) @ eigvecs.T
-                sigma = 0.5 * (sigma + sigma.T)
+                sigma_scaled = (eigvecs * eigvals_floored) @ eigvecs.T
+                sigma_scaled = 0.5 * (sigma_scaled + sigma_scaled.T)
                 eigh_fallback_used = True
                 warnings_list.append(
                     {
                         "code": "OOD_MAHALANOBIS_EIGH_FALLBACK",
                         "message": (
                             "Cholesky factorization failed even after jitter; used symmetric "
-                            f"eigendecomposition with eigenvalue floor {self.ridge_eps:.3e}."
+                            f"eigendecomposition with eigenvalue floor {solve_jitter:.3e}."
                         ),
                         "details": {
                             "min_eigenvalue_before_floor": min_eig,
                             "ridge_eps": self.ridge_eps,
+                            "scale": scale,
                         },
                     }
                 )
 
+        if scale == 1.0:
+            cov_out = sigma_scaled
+        else:
+            scale_sq_out = scale * scale
+            if math.isfinite(scale_sq_out):
+                cov_out = scale_sq_out * sigma_scaled
+            else:
+                cov_out = np.full_like(sigma_scaled, np.nan)
+
         self.classes_ = classes
         self.means_ = means
-        self.covariance_ = sigma
+        self.covariance_ = cov_out
         self.shrinkage_alpha_ = shrinkage_alpha
         self.feature_dim_ = int(p)
         self.n_train_ = int(n_train)
@@ -596,6 +678,7 @@ class MahalanobisScorer:
         self._cho_factor = cho_fac
         self._eigh_vecs = eigh_vecs
         self._eigh_inv_vals = eigh_inv_vals
+        self._scale = scale
         self.is_fitted_ = True
         return self
 
@@ -623,13 +706,13 @@ class MahalanobisScorer:
 
         min_sq_dists = np.full(X_arr.shape[0], np.inf, dtype=np.float64)
         for mu_c in self.means_:
-            diff = X_arr - mu_c
+            diff_scaled = (X_arr - mu_c) / self._scale
             if self._cho_factor is not None:
-                solved = cho_solve(self._cho_factor, diff.T, check_finite=False)
-                sq_dists = np.maximum(0.0, np.sum(diff.T * solved, axis=0))
+                solved = cho_solve(self._cho_factor, diff_scaled.T, check_finite=False)
+                sq_dists = np.maximum(0.0, np.sum(diff_scaled.T * solved, axis=0))
             else:
                 assert self._eigh_vecs is not None and self._eigh_inv_vals is not None
-                proj = diff @ self._eigh_vecs
+                proj = diff_scaled @ self._eigh_vecs
                 sq_dists = np.maximum(
                     0.0, np.sum((proj * proj) * self._eigh_inv_vals[None, :], axis=1)
                 )
@@ -784,7 +867,18 @@ class KNNScorer:
         np.ndarray
             1D non-negative ``float64`` array of shape ``(N,)`` (``higher_is_ood``).
         """
-        scores, _ = self._score_with_diagnostics(X)
+        scores, n_zero_query = self._score_with_diagnostics(X)
+        if n_zero_query > 0:
+            self.warnings_.append(
+                {
+                    "code": "OOD_KNN_ZERO_NORM_VECTORS",
+                    "message": (
+                        f"Encountered {n_zero_query} zero-norm vector(s) in query X during "
+                        "row normalization; retained as zero vectors without division by zero."
+                    ),
+                    "details": {"split": "query", "zero_norm_count": n_zero_query},
+                }
+            )
         return scores
 
 
@@ -973,6 +1067,28 @@ def audit_ood(
                         "train": knn_scorer.train_zero_norm_count_,
                         "id_test": n_zero_id,
                         "ood_test": n_zero_ood,
+                    },
+                )
+            )
+
+        n_exact_id_matches = int(np.sum(id_scores <= 1e-12))
+        exact_match_frac = float(n_exact_id_matches) / float(id_scores.size)
+        if exact_match_frac >= 0.5:
+            findings.append(
+                Finding(
+                    code="OOD_TRAIN_TEST_EXACT_MATCH",
+                    module="ood",
+                    severity=Severity.WARNING,
+                    category="quality",
+                    message=(
+                        f"{n_exact_id_matches}/{id_scores.size} ({exact_match_frac:.1%}) "
+                        "ID test embeddings have kNN distance <= 1e-12 to X_train, "
+                        "indicating possible train-test duplication or leakage."
+                    ),
+                    details={
+                        "n_exact_matches": n_exact_id_matches,
+                        "n_id_test": int(id_scores.size),
+                        "exact_match_fraction": exact_match_frac,
                     },
                 )
             )

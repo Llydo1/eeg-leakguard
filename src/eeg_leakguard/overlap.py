@@ -273,6 +273,7 @@ def _sweep_sorted_groups(
     n_guard_violations = 0
     max_overlap_duration = 0.0
     min_signed_gap: float | None = None
+    min_non_overlapping_gap: float | None = None
     overlap_pairs: list[dict[str, Any]] = []
     guard_pairs: list[dict[str, Any]] = []
     contaminated_eval: set[int] = set()
@@ -287,10 +288,14 @@ def _sweep_sorted_groups(
         best2_end = -math.inf
         best2_split: str | None = None
 
-        # Global expiry min-heap keyed by (e_a + guard_band + tiny_margin, idx_a, split_a)
-        # coupled with per-split ordered active index sets for O(N log N + V) cross-split sweeps.
-        expiry_heap: list[tuple[float, int, str]] = []
-        active_by_split: dict[str, dict[int, None]] = {}
+        # Per-split max-heaps keyed by (-e_a, idx_a). Because indices are sorted by
+        # non-decreasing start s_b, IEEE-754 monotonicity of subtraction guarantees that
+        # for any earlier window a (s_a <= s_b), d(a, b) < guard_band iff s_b - e_a < guard_band.
+        # When s_b - top_e >= guard_band, no window in that split can violate b (or any
+        # future b' >= b), so the split is pruned from active_splits until a new window arrives.
+        # Complexity: O(N log N + V log N) even at exact guard-band boundaries.
+        max_heaps: dict[str, list[tuple[float, int]]] = {}
+        active_splits: set[str] = set()
 
         for idx_b in indices:
             s_b = float(starts[idx_b])
@@ -312,22 +317,34 @@ def _sweep_sorted_groups(
                 if min_signed_gap is None or cand_gap < min_signed_gap:
                     min_signed_gap = cand_gap
 
-            # 2. Pop expired windows that cannot satisfy d(a, b') < guard_band for any b' >= b
-            while expiry_heap and expiry_heap[0][0] <= s_b:
-                _, idx_exp, sp_exp = heapq.heappop(expiry_heap)
-                bucket = active_by_split.get(sp_exp)
-                if bucket is not None:
-                    bucket.pop(idx_exp, None)
-                    if not bucket:
-                        del active_by_split[sp_exp]
-
-            # 3. Inspect remaining active cross-split windows (each is an exact/near boundary match)
-            for sp_a, bucket in active_by_split.items():
+            # 2. Inspect only genuinely violating cross-split windows via per-split max-heaps
+            expired_splits: list[str] = []
+            for sp_a in list(active_splits):
                 if sp_a == sp_b:
                     continue
-                for idx_a in bucket:
+                heap_a = max_heaps[sp_a]
+                popped: list[tuple[float, int]] = []
+                while heap_a:
+                    neg_e_a, idx_a = heap_a[0]
+                    e_a = -neg_e_a
+                    if s_b - e_a >= guard_band:
+                        if e_a <= s_b:
+                            non_ov_gap = float(s_b - e_a)
+                            if non_ov_gap == 0.0:
+                                non_ov_gap = 0.0
+                            if (
+                                min_non_overlapping_gap is None
+                                or non_ov_gap < min_non_overlapping_gap
+                            ):
+                                min_non_overlapping_gap = non_ov_gap
+                        if not popped:
+                            expired_splits.append(sp_a)
+                        break
+
+                    heapq.heappop(heap_a)
+                    popped.append((neg_e_a, idx_a))
+
                     s_a = float(starts[idx_a])
-                    e_a = float(ends[idx_a])
                     d = max(s_a, s_b) - min(e_a, e_b)
                     if d == 0.0:
                         d = 0.0
@@ -363,6 +380,8 @@ def _sweep_sorted_groups(
                             )
                     elif guard_band > 0.0 and d < guard_band:
                         n_guard_violations += 1
+                        if min_non_overlapping_gap is None or d < min_non_overlapping_gap:
+                            min_non_overlapping_gap = float(d)
                         if track_eval_split is not None:
                             if sp_a == track_eval_split:
                                 contaminated_eval.add(idx_a)
@@ -385,7 +404,13 @@ def _sweep_sorted_groups(
                                 }
                             )
 
-            # 4. Update top-2 max_end tracker
+                for entry in popped:
+                    heapq.heappush(heap_a, entry)
+
+            if expired_splits:
+                active_splits.difference_update(expired_splits)
+
+            # 3. Update top-2 max_end tracker
             if best1_split is None or sp_b == best1_split:
                 if best1_split is None or e_b > best1_end:
                     best1_end = e_b
@@ -399,23 +424,20 @@ def _sweep_sorted_groups(
                 best2_end = e_b
                 best2_split = sp_b
 
-            # 5. Insert b into active structures (with tiny ULP cushion when guard_band > 0)
-            if guard_band > 0.0:
-                cushion = 1e-12 * max(1.0, abs(e_b), abs(guard_band))
-                expire_at = e_b + guard_band + cushion
+            # 4. Insert b into its split's max-heap and reactivate the split
+            heap_b = max_heaps.get(sp_b)
+            if heap_b is None:
+                max_heaps[sp_b] = [(-e_b, idx_b)]
             else:
-                expire_at = e_b
-            heapq.heappush(expiry_heap, (expire_at, idx_b, sp_b))
-            if sp_b not in active_by_split:
-                active_by_split[sp_b] = {idx_b: None}
-            else:
-                active_by_split[sp_b][idx_b] = None
+                heapq.heappush(heap_b, (-e_b, idx_b))
+            active_splits.add(sp_b)
 
     return {
         "n_overlaps": n_overlaps,
         "n_guard_violations": n_guard_violations,
         "max_overlap_duration": float(max_overlap_duration),
         "min_signed_gap": min_signed_gap,
+        "min_non_overlapping_gap": min_non_overlapping_gap,
         "overlap_pairs": overlap_pairs,
         "guard_pairs": guard_pairs,
         "contaminated_eval": contaminated_eval,
@@ -502,6 +524,7 @@ def audit_window_overlap(
     n_guard: int = sweep["n_guard_violations"]
     max_ov_dur: float = sweep["max_overlap_duration"]
     min_signed_gap: float | None = sweep["min_signed_gap"]
+    min_non_ov_gap: float | None = sweep["min_non_overlapping_gap"]
     overlap_pairs: list[dict[str, Any]] = sweep["overlap_pairs"]
     guard_pairs: list[dict[str, Any]] = sweep["guard_pairs"]
 
@@ -534,11 +557,12 @@ def audit_window_overlap(
                 message=(
                     f"Detected {n_guard} non-overlapping cross-split window pair(s) "
                     f"violating guard_band={guard_band_val} "
-                    f"(min observed signed gap={min_signed_gap})."
+                    f"(min observed non-overlapping gap={min_non_ov_gap})."
                 ),
                 details={
                     "guard_band": guard_band_val,
                     "n_violations": n_guard,
+                    "min_non_overlapping_gap_observed": min_non_ov_gap,
                     "min_signed_gap_observed": min_signed_gap,
                 },
             )
@@ -548,6 +572,7 @@ def audit_window_overlap(
     summary: dict[str, Any] = {
         "leakage_detected": bool(n_overlaps > 0 or n_guard > 0),
         "min_signed_gap_observed": min_signed_gap,
+        "min_non_overlapping_gap_observed": min_non_ov_gap,
         "total_proximity_violations": int(n_overlaps + n_guard),
         "n_groups": len(grouped_sorted),
         "n_splits": len(unique_splits),
@@ -607,7 +632,7 @@ def _prepare_normalized_vectors(
     metric: Literal["cosine", "pearson"],
     block_size: int,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Return unit-normalized vectors and boolean valid mask for cosine/Pearson similarity."""
+    """Return unit-normalized vectors (overflow-safe at 1e300) and valid mask."""
     n_windows, feature_dim = mat.shape
     normalized = np.zeros((n_windows, feature_dim), dtype=np.float64)
     valid = np.zeros(n_windows, dtype=bool)
@@ -618,29 +643,37 @@ def _prepare_normalized_vectors(
         chunk = mat[start:stop]
 
         if metric == "cosine":
-            norms = np.linalg.norm(chunk, axis=1)
-            ok = norms > tiny
-            if np.any(ok):
-                scaled = chunk[ok] / norms[ok, None]
-                finite_ok = np.all(np.isfinite(scaled), axis=1)
-                ok_indices = np.flatnonzero(ok)
-                good_indices = ok_indices[finite_ok]
-                normalized[start + good_indices] = scaled[finite_ok]
-                valid[start + good_indices] = True
+            max_abs = np.max(np.abs(chunk), axis=1)
+            ok_mag = max_abs > 0.0
+            if np.any(ok_mag):
+                pre = chunk[ok_mag] / max_abs[ok_mag, None]
+                norms = np.linalg.norm(pre, axis=1)
+                ok_norm = norms > 0.0
+                if np.any(ok_norm):
+                    scaled = pre[ok_norm] / norms[ok_norm, None]
+                    finite_ok = np.all(np.isfinite(scaled), axis=1)
+                    ok_indices = np.flatnonzero(ok_mag)[ok_norm]
+                    good_indices = ok_indices[finite_ok]
+                    normalized[start + good_indices] = scaled[finite_ok]
+                    valid[start + good_indices] = True
         else:
             # Pearson correlation: exclude exact constant rows and numerical zero-variance rows
             is_const = np.all(chunk == chunk[:, :1], axis=1)
-            raw_norms = np.linalg.norm(chunk, axis=1)
-            centered = chunk - np.mean(chunk, axis=1, keepdims=True)
-            c_norms = np.linalg.norm(centered, axis=1)
-            ok = (~is_const) & (c_norms > tiny) & (c_norms > 1e-12 * raw_norms)
-            if np.any(ok):
-                scaled = centered[ok] / c_norms[ok, None]
-                finite_ok = np.all(np.isfinite(scaled), axis=1)
-                ok_indices = np.flatnonzero(ok)
-                good_indices = ok_indices[finite_ok]
-                normalized[start + good_indices] = scaled[finite_ok]
-                valid[start + good_indices] = True
+            max_abs = np.max(np.abs(chunk), axis=1)
+            non_zero = (~is_const) & (max_abs > 0.0)
+            if np.any(non_zero):
+                pre = chunk[non_zero] / max_abs[non_zero, None]
+                raw_norms = np.linalg.norm(pre, axis=1)
+                centered = pre - np.mean(pre, axis=1, keepdims=True)
+                c_norms = np.linalg.norm(centered, axis=1)
+                ok_sub = (c_norms > tiny) & (c_norms > 1e-12 * raw_norms)
+                if np.any(ok_sub):
+                    scaled = centered[ok_sub] / c_norms[ok_sub, None]
+                    finite_ok = np.all(np.isfinite(scaled), axis=1)
+                    ok_indices = np.flatnonzero(non_zero)[ok_sub]
+                    good_indices = ok_indices[finite_ok]
+                    normalized[start + good_indices] = scaled[finite_ok]
+                    valid[start + good_indices] = True
 
     return normalized, valid
 

@@ -27,6 +27,7 @@ _STANDARD_SPLIT_PRIORITY: dict[str, int] = {
 
 _MAX_TEMPORAL_VIOLATION_EXAMPLES: int = 100
 _MAX_CV_INDEX_OVERLAP_EXAMPLES: int = 100
+_TEMPORAL_GAP_TOL: float = 1e-12
 
 
 def _split_sort_key(split_name: str) -> tuple[int, str]:
@@ -252,7 +253,10 @@ def _check_temporal_gaps(
             t_r = float(timestamps[pos_r])
             sp_r = split_labels[pos_r]
 
-            while left < right and (t_r - float(timestamps[positions[left]])) >= threshold:
+            while (
+                left < right
+                and (t_r - float(timestamps[positions[left]])) + _TEMPORAL_GAP_TOL >= threshold
+            ):
                 sp_l = split_labels[positions[left]]
                 window_split_counts[sp_l] -= 1
                 if window_split_counts[sp_l] == 0:
@@ -426,6 +430,84 @@ def _make_overlap_finding(
     )
 
 
+def _validate_causal_split_order(causal_split_order: Sequence[str]) -> tuple[str, ...]:
+    """Validate a non-empty sequence of unique split names defining causal order."""
+    if isinstance(causal_split_order, (str, bytes)) or not isinstance(
+        causal_split_order, Sequence
+    ):
+        raise ValueError(
+            "causal_split_order must be a non-empty sequence of unique split names."
+        )
+    cleaned = [str(item) for item in causal_split_order]
+    if len(cleaned) < 2:
+        raise ValueError("causal_split_order must contain at least 2 distinct split names.")
+    if len(set(cleaned)) != len(cleaned):
+        raise ValueError("causal_split_order must not contain duplicate split names.")
+    return tuple(cleaned)
+
+
+def _check_causal_order(
+    timestamps: np.ndarray,
+    split_labels: Sequence[str],
+    temporal_groups: Sequence[tuple[str, ...]],
+    *,
+    causal_split_order: Sequence[str],
+    min_gap: float,
+    max_examples: int = _MAX_TEMPORAL_VIOLATION_EXAMPLES,
+) -> tuple[int, list[dict[str, Any]]]:
+    """Check that later splits in ``causal_split_order`` do not precede earlier splits.
+
+    Within each temporal group, for any split pair ``(earlier, later)`` with
+    ``rank(earlier) < rank(later)``, flags violations where
+    ``t_later - t_earlier < min_gap - _TEMPORAL_GAP_TOL``.
+    """
+    rank_map = {name: idx for idx, name in enumerate(causal_split_order)}
+    grouped: dict[tuple[str, ...], dict[str, list[tuple[float, int]]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
+    for pos, (grp, sp) in enumerate(zip(temporal_groups, split_labels, strict=True)):
+        if sp in rank_map:
+            grouped[grp][sp].append((float(timestamps[pos]), pos))
+
+    n_violations = 0
+    examples: list[dict[str, Any]] = []
+    req_gap = float(min_gap)
+
+    for grp in sorted(grouped.keys()):
+        by_split = grouped[grp]
+        present = sorted(by_split.keys(), key=lambda s: rank_map[s])
+        if len(present) < 2:
+            continue
+        grp_label = _format_entity_key(grp)
+        for i in range(len(present)):
+            sp_earlier = present[i]
+            earlier_pts = by_split[sp_earlier]
+            max_t_earlier, pos_max_e = max(earlier_pts, key=lambda x: (x[0], -x[1]))
+            for j in range(i + 1, len(present)):
+                sp_later = present[j]
+                later_pts = by_split[sp_later]
+                min_t_later, pos_min_l = min(later_pts, key=lambda x: (x[0], x[1]))
+                delta = min_t_later - max_t_earlier
+                if delta + _TEMPORAL_GAP_TOL < req_gap:
+                    n_violations += 1
+                    if len(examples) < max_examples:
+                        examples.append(
+                            {
+                                "group": grp_label,
+                                "earlier_split": sp_earlier,
+                                "later_split": sp_later,
+                                "max_earlier_timestamp": float(max_t_earlier),
+                                "min_later_timestamp": float(min_t_later),
+                                "gap": float(delta),
+                                "required_gap": req_gap,
+                                "earlier_index": int(pos_max_e),
+                                "later_index": int(pos_min_l),
+                            }
+                        )
+
+    return n_violations, examples
+
+
 def audit_splits(
     splits: ArrayLike,
     *,
@@ -440,6 +522,8 @@ def audit_splits(
     require_subject_disjoint: bool = True,
     require_session_disjoint: bool = True,
     require_block_disjoint: bool = True,
+    require_causal_order: bool = False,
+    causal_split_order: Sequence[str] = ("train", "val", "test"),
 ) -> SplitAuditResult:
     """Audit a flat sample-level split assignment for group and temporal leakage.
 
@@ -481,6 +565,12 @@ def audit_splits(
         If ``True``, cross-split session overlap emits a ``leakage`` ``ERROR``.
     require_block_disjoint : bool, default=True
         If ``True``, cross-split block overlap emits a ``leakage`` ``ERROR``.
+    require_causal_order : bool, default=False
+        If ``True`` and ``timestamps`` is provided, verify that within each
+        temporal group every later split in ``causal_split_order`` starts at
+        least ``min_temporal_gap or 0.0`` after every earlier split ends.
+    causal_split_order : Sequence[str], default=("train", "val", "test")
+        Ordered split names enforced when ``require_causal_order=True``.
 
     Returns
     -------
@@ -493,6 +583,7 @@ def audit_splits(
     min_gap_val = _validate_non_negative_optional_float(
         min_temporal_gap, name="min_temporal_gap"
     )
+    causal_order_tuple = _validate_causal_split_order(causal_split_order)
 
     split_list = _validate_1d_categorical(splits, name="splits")
     n_samples = len(split_list)
@@ -600,10 +691,11 @@ def audit_splits(
                         )
                     )
 
-    # Temporal-gap checks
+    # Temporal-gap and optional causal-order checks
     min_temporal_gap_observed: float | None = None
     total_temporal_violations = 0
     temporal_gap_violations: list[dict[str, Any]] = []
+    total_causal_violations = 0
 
     if ts_arr is not None:
         if len(ordered_splits) >= 2:
@@ -644,20 +736,62 @@ def audit_splits(
                         },
                     )
                 )
-    elif min_gap_val is not None:
-        findings.append(
-            Finding(
-                code="SPLIT_TEMPORAL_GAP_SKIPPED",
-                module="splits",
-                severity=Severity.WARNING,
-                category="quality",
-                message=(
-                    "min_temporal_gap was specified without timestamps; "
-                    "temporal-gap leakage check was skipped."
-                ),
-                details={"min_temporal_gap": min_gap_val},
+            if require_causal_order:
+                total_causal_violations, causal_examples = _check_causal_order(
+                    ts_arr,
+                    split_list,
+                    temp_groups,
+                    causal_split_order=causal_order_tuple,
+                    min_gap=0.0 if min_gap_val is None else min_gap_val,
+                )
+                if total_causal_violations > 0:
+                    findings.append(
+                        Finding(
+                            code="SPLIT_CAUSAL_ORDER_VIOLATION",
+                            module="splits",
+                            severity=Severity.ERROR,
+                            category="leakage",
+                            message=(
+                                f"Detected {total_causal_violations} causal-order violation(s) "
+                                f"against order {list(causal_order_tuple)}."
+                            ),
+                            details={
+                                "causal_split_order": list(causal_order_tuple),
+                                "min_temporal_gap": 0.0 if min_gap_val is None else min_gap_val,
+                                "n_violations": total_causal_violations,
+                                "examples": causal_examples,
+                            },
+                        )
+                    )
+    else:
+        if min_gap_val is not None:
+            findings.append(
+                Finding(
+                    code="SPLIT_TEMPORAL_GAP_SKIPPED",
+                    module="splits",
+                    severity=Severity.WARNING,
+                    category="quality",
+                    message=(
+                        "min_temporal_gap was specified without timestamps; "
+                        "temporal-gap leakage check was skipped."
+                    ),
+                    details={"min_temporal_gap": min_gap_val},
+                )
             )
-        )
+        if require_causal_order:
+            findings.append(
+                Finding(
+                    code="SPLIT_CAUSAL_ORDER_SKIPPED",
+                    module="splits",
+                    severity=Severity.WARNING,
+                    category="quality",
+                    message=(
+                        "require_causal_order was specified without timestamps; "
+                        "causal-order check was skipped."
+                    ),
+                    details={"causal_split_order": list(causal_order_tuple)},
+                )
+            )
 
     # Class-structure diagnostics
     single_class_splits: list[str] = []
@@ -694,6 +828,7 @@ def audit_splits(
         "total_session_overlap_pairs": len(session_overlaps),
         "total_block_overlap_pairs": len(block_overlaps),
         "total_temporal_gap_violations": int(total_temporal_violations),
+        "total_causal_order_violations": int(total_causal_violations),
         "temporal_gap_violations_truncated": bool(
             total_temporal_violations > len(temporal_gap_violations)
         ),
@@ -962,9 +1097,29 @@ def audit_cv_splits(
 
         fold_findings: list[Finding] = []
 
-        # 1. Direct CV index overlap
+        # 1. Direct CV index overlap and intra-fold duplicate indices
         tr_list = train_idx.tolist()
         va_list = val_idx.tolist()
+        n_tr_dups = len(tr_list) - len(set(tr_list))
+        n_va_dups = len(va_list) - len(set(va_list))
+        if n_tr_dups > 0 or n_va_dups > 0:
+            fold_findings.append(
+                Finding(
+                    code="CV_DUPLICATE_INDICES",
+                    module="splits",
+                    severity=Severity.WARNING,
+                    category="quality",
+                    message=(
+                        f"Fold {k} contains duplicate sample indices within partition(s) "
+                        f"(train={n_tr_dups}, val={n_va_dups})."
+                    ),
+                    details={
+                        "fold": k,
+                        "train_duplicates": int(n_tr_dups),
+                        "val_duplicates": int(n_va_dups),
+                    },
+                )
+            )
         shared_indices = sorted(set(tr_list) & set(va_list))
         if shared_indices:
             total_index_overlap_folds += 1

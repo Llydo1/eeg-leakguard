@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum, IntEnum
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 from numpy.typing import ArrayLike
@@ -648,9 +648,20 @@ class OverlapAuditResult:
         d = _require_mapping(data, cls_name=cls.__name__)
         raw_curve = d.get("guard_band_curve")
         curve = None if raw_curve is None else [dict(x) for x in raw_curve]
-        max_ov = _as_optional_float(
-            d.get("max_overlap_duration", 0.0), field_name="max_overlap_duration"
-        )
+        if "max_overlap_duration" in d:
+            if d["max_overlap_duration"] is None:
+                raise ValueError(
+                    "Field 'max_overlap_duration' must be a non-negative finite float, got None."
+                )
+            max_ov = _as_optional_float(
+                d["max_overlap_duration"], field_name="max_overlap_duration"
+            )
+            if max_ov is None:
+                raise ValueError(
+                    "Field 'max_overlap_duration' must be a non-negative finite float."
+                )
+        else:
+            max_ov = 0.0
         return cls(
             status=_parse_enum(
                 _require_key(d, "status", cls_name=cls.__name__),
@@ -664,7 +675,7 @@ class OverlapAuditResult:
                 d.get("cross_split_interval_overlaps", 0),
                 field_name="cross_split_interval_overlaps",
             ),
-            max_overlap_duration=0.0 if max_ov is None else max_ov,
+            max_overlap_duration=max_ov,
             overlap_pairs=[dict(x) for x in d.get("overlap_pairs", [])],
             guard_band=_as_optional_float(d.get("guard_band"), field_name="guard_band"),
             guard_band_violations=_as_int(
@@ -1106,23 +1117,24 @@ class AuditReport:
         return AuditStatus.PASS
 
     def resolve_exit_code(self, *, strict: bool = False) -> ExitCode:
-        """Compute deterministic :class:`ExitCode` with strict precedence.
+        """Compute deterministic :class:`ExitCode` with strict category precedence.
 
         Precedence order:
-        1. ``INPUT_VALIDATION_ERROR (4)``: validation finding at ``ERROR`` (or ``WARNING``
-           if ``strict``).
-        2. ``LEAKAGE_DETECTED (2)``: ``splits``/``overlap`` failure or ``leakage`` finding at
-           ``ERROR`` (or ``WARN``/``WARNING`` if ``strict``).
-        3. ``QUALITY_THRESHOLD_FAILED (3)``: ``calibration``/``ood`` failure, ``quality`` finding
-           at ``ERROR`` (or ``WARN``/``WARNING`` if ``strict``), or any remaining ``WARNING``
-           if ``strict``.
-        4. ``RUNTIME_ERROR (1)``: any remaining ``ERROR`` finding (e.g., ``category="runtime"``).
+        1. ``INPUT_VALIDATION_ERROR (4)``: ``validation`` finding at ``ERROR`` (or
+           ``WARNING`` if ``strict``).
+        2. ``LEAKAGE_DETECTED (2)``: ``splits``/``overlap`` ``FAIL`` status or
+           ``leakage`` finding at ``ERROR`` (or ``WARNING`` if ``strict``).
+        3. ``QUALITY_THRESHOLD_FAILED (3)``: ``calibration``/``ood`` ``FAIL`` status,
+           ``quality`` finding at ``ERROR`` (or ``WARNING`` if ``strict``), or any
+           remaining non-runtime ``WARNING`` if ``strict``.
+        4. ``RUNTIME_ERROR (1)``: ``runtime`` finding at ``ERROR`` (or ``WARNING`` if
+           ``strict``) or any remaining ``ERROR`` finding.
         5. ``OK (0)``: clean audit.
 
         Parameters
         ----------
         strict : bool, default=False
-            Promote warnings to failures using the same category precedence.
+            Promote warnings to failures routed strictly by ``finding.category``.
 
         Returns
         -------
@@ -1134,30 +1146,36 @@ class AuditReport:
         def _finding_triggered(f: Finding) -> bool:
             return f.severity == Severity.ERROR or (strict and f.severity == Severity.WARNING)
 
-        def _module_triggered(mod: Any) -> bool:
-            if mod is None:
-                return False
-            return mod.status == AuditStatus.FAIL or (strict and mod.status == AuditStatus.WARN)
+        def _module_failed(mod: Any) -> bool:
+            return mod is not None and mod.status == AuditStatus.FAIL
 
         if any(f.category == "validation" and _finding_triggered(f) for f in findings):
             return ExitCode.INPUT_VALIDATION_ERROR
 
         if (
-            _module_triggered(self.splits)
-            or _module_triggered(self.overlap)
+            _module_failed(self.splits)
+            or _module_failed(self.overlap)
             or any(f.category == "leakage" and _finding_triggered(f) for f in findings)
         ):
             return ExitCode.LEAKAGE_DETECTED
 
         if (
-            _module_triggered(self.calibration)
-            or _module_triggered(self.ood)
+            _module_failed(self.calibration)
+            or _module_failed(self.ood)
             or any(f.category == "quality" and _finding_triggered(f) for f in findings)
-            or (strict and any(f.severity == Severity.WARNING for f in findings))
+            or (
+                strict
+                and any(
+                    f.severity == Severity.WARNING and f.category != "runtime"
+                    for f in findings
+                )
+            )
         ):
             return ExitCode.QUALITY_THRESHOLD_FAILED
 
-        if any(f.severity == Severity.ERROR for f in findings):
+        if any(f.category == "runtime" and _finding_triggered(f) for f in findings) or any(
+            f.severity == Severity.ERROR for f in findings
+        ):
             return ExitCode.RUNTIME_ERROR
 
         return ExitCode.OK
@@ -1167,6 +1185,137 @@ class AuditReport:
         self.status = self.resolve_status(strict=strict)
         self.exit_code = self.resolve_exit_code(strict=strict)
         return self
+
+    def format_summary(self, fmt: Literal["text", "markdown"] = "text") -> str:
+        """Format a concise human-readable summary in plain text or Markdown.
+
+        Parameters
+        ----------
+        fmt : {"text", "markdown"}, default="text"
+            Output formatting style (pure stdlib, no external dependencies).
+
+        Returns
+        -------
+        str
+            Formatted report summary summarizing verdict, exit code, module
+            metrics, and aggregated findings.
+        """
+        if fmt not in ("text", "markdown"):
+            raise ValueError(f"Unsupported summary format {fmt!r}; expected 'text' or 'markdown'.")
+
+        is_md = fmt == "markdown"
+        lines: list[str] = []
+        verdict = self.status.value.upper()
+        code_val = int(self.exit_code)
+        code_name = self.exit_code.name
+
+        if is_md:
+            lines.append(f"## eeg-leakguard Audit Report — {verdict} (exit {code_val})")
+            lines.append("")
+            lines.append(
+                f"- **Status**: `{verdict}` (`{code_name}`, exit code `{code_val}`)"
+            )
+            lines.append(
+                f"- **Version**: package `{self.package_version}` / schema `{self.schema_version}`"
+            )
+            lines.append(f"- **Timestamp (UTC)**: `{self.timestamp_utc}`")
+            if self.input_fingerprints:
+                names = ", ".join(
+                    f"`{fp.metadata.get('filename', fp.name)}`" for fp in self.input_fingerprints
+                )
+                lines.append(f"- **Inputs**: {names}")
+        else:
+            lines.append(f"eeg-leakguard Audit Report: {verdict} ({code_name}, exit={code_val})")
+            lines.append(
+                f"Version: package={self.package_version} schema={self.schema_version} "
+                f"timestamp={self.timestamp_utc}"
+            )
+            if self.input_fingerprints:
+                names = ", ".join(
+                    str(fp.metadata.get("filename", fp.name)) for fp in self.input_fingerprints
+                )
+                lines.append(f"Inputs: {names}")
+
+        def _fmt_num(val: float | None, digits: int = 4) -> str:
+            return "n/a" if val is None else f"{val:.{digits}f}"
+
+        mod_rows: list[tuple[str, str, str]] = []
+        if self.splits is not None:
+            s = self.splits
+            detail = (
+                f"n={s.n_samples}, subj_ov={len(s.subject_overlaps)}, "
+                f"ses_ov={len(s.session_overlaps)}, blk_ov={len(s.block_overlaps)}, "
+                f"gap_viol={len(s.temporal_gap_violations)}, "
+                f"min_gap={_fmt_num(s.min_temporal_gap_observed)}"
+            )
+            mod_rows.append(("splits", s.status.value.upper(), detail))
+        if self.overlap is not None:
+            o = self.overlap
+            detail = (
+                f"n={o.n_windows}, overlaps={o.cross_split_interval_overlaps}, "
+                f"guard_viol={o.guard_band_violations}, "
+                f"exact_dups={o.exact_duplicate_pairs}, "
+                f"near_dups={o.near_duplicate_pairs}"
+            )
+            mod_rows.append(("overlap", o.status.value.upper(), detail))
+        if self.calibration is not None:
+            c = self.calibration
+            detail = (
+                f"n={c.n_samples}, pooled_ece={_fmt_num(c.pooled_ece)}, "
+                f"macro_ece={_fmt_num(c.subject_macro_ece)}, "
+                f"gap={_fmt_num(c.pooled_vs_macro_gap)}, "
+                f"brier={_fmt_num(c.brier_score)}, nll={_fmt_num(c.nll)}"
+            )
+            if c.temperature_scaling is not None:
+                detail += f", T={c.temperature_scaling.temperature:.4f}"
+            mod_rows.append(("calibration", c.status.value.upper(), detail))
+        if self.ood is not None:
+            d = self.ood
+            detail = (
+                f"method={d.method}, auroc={_fmt_num(d.auroc)}, "
+                f"auprc={_fmt_num(d.auprc)}, fpr95={_fmt_num(d.fpr_at_95_tpr)}"
+            )
+            mod_rows.append(("ood", d.status.value.upper(), detail))
+
+        if mod_rows:
+            if is_md:
+                lines.append("")
+                lines.append("### Modules")
+                lines.append("| Module | Status | Key Metrics |")
+                lines.append("| --- | --- | --- |")
+                for mod_name, mod_status, detail in mod_rows:
+                    lines.append(f"| `{mod_name}` | `{mod_status}` | {detail} |")
+            else:
+                lines.append("")
+                lines.append("Modules:")
+                for mod_name, mod_status, detail in mod_rows:
+                    lines.append(f"  - {mod_name} [{mod_status}]: {detail}")
+
+        findings = self.all_findings()
+        if findings:
+            if is_md:
+                lines.append("")
+                lines.append(f"### Findings ({len(findings)})")
+                for f in findings:
+                    lines.append(
+                        f"- **`{f.severity.value.upper()}`** (`{f.category}` / `{f.module}` / "
+                        f"`{f.code}`): {f.message}"
+                    )
+            else:
+                lines.append("")
+                lines.append(f"Findings ({len(findings)}):")
+                for f in findings:
+                    lines.append(
+                        f"  - [{f.severity.value.upper()}] ({f.category}/{f.module}) "
+                        f"{f.code}: {f.message}"
+                    )
+        else:
+            lines.append("")
+            lines.append("### Findings" if is_md else "Findings: none")
+            if is_md:
+                lines.append("No findings reported.")
+
+        return "\n".join(lines)
 
     def to_dict(self, *, sanitize_non_finite: bool = True) -> dict[str, Any]:
         """Serialize the full report to a JSON-compatible dictionary."""
