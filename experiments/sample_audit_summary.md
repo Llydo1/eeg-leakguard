@@ -6,27 +6,27 @@
 ## Splits & Window Overlap
 | Protocol | Status | Exit | Temporal-Gap Viol. | Interval Overlaps | Guard-Band Viol. |
 | --- | :---: | :---: | :---: | :---: | :---: |
-| Naive random | `fail` | `2` | 100 | 310 | 263 |
+| Naive random | `fail` | `2` | 537 | 269 | 268 |
 | Subject-grouped | `pass` | `0` | 0 | 0 | 0 |
 
 ## Guard-Band Sensitivity (Real Ridge Classifier, 60/40 Split)
 | Guard (s) | Affected (%) | Surviving | Surviving Acc. |
 | :---: | :---: | :---: | :---: |
-| 0.0 | 5.0% | 228 | 0.7588 |
-| 2.0 | 10.0% | 216 | 0.7454 |
-| 5.0 | 20.0% | 192 | 0.7135 |
-| 10.0 | 30.0% | 168 | 0.6845 |
-| 20.0 | 55.0% | 108 | 0.5556 |
-| 30.0 | 80.0% | 48 | 0.2500 |
+| 0.0 | 5.0% | 228 | 0.7281 |
+| 2.0 | 10.0% | 216 | 0.7269 |
+| 5.0 | 20.0% | 192 | 0.7188 |
+| 10.0 | 30.0% | 168 | 0.7381 |
+| 20.0 | 55.0% | 108 | 0.7500 |
+| 30.0 | 80.0% | 48 | 0.7292 |
 
 ## Subject-Aware Calibration (`n_bins=10`, 70/30 Cohort Ratio)
-- Before scaling: `pooled_ece=0.0983`, `subject_macro_ece=0.2778`, `gap=0.1795`
-- Val-only temperature scaling (`T*=2.2889`): `val_nll 1.0812 -> 0.9397`, `test_pooled_ece 0.0983 -> 0.0916`, `test_macro_ece 0.2778 -> 0.2026`
+- Before scaling: `pooled_ece=0.1116`, `subject_macro_ece=0.2824`, `gap=0.1708`
+- Val-only temperature scaling (`T*=2.3564`): `val_nll 1.1032 -> 0.9577`, `test_pooled_ece 0.1116 -> 0.0927`, `test_macro_ece 0.2824 -> 0.1874`
 
 ## High-Dimensional OOD (`p=140 > n_train=100`)
 | Scorer | AUROC | AUPRC | FPR@95TPR |
 | --- | :---: | :---: | :---: |
-| Mahalanobis (Ledoit-Wolf) | 0.9944 | 0.9954 | 0.0167 |
-| kNN (L2, normalized, k=10) | 0.8400 | 0.8214 | 0.5833 |
-| kNN (cosine, normalized, k=10) | 0.8400 | 0.8214 | 0.5833 |
-| MSP (logits) | 0.5242 | 0.5072 | 0.9750 |
+| Mahalanobis (Ledoit-Wolf) | 0.9940 | 0.9944 | 0.0417 |
+| kNN (unit-norm L2/Cosine, k=10) | 0.8633 | 0.8549 | 0.5667 |
+| kNN (unnormalized L2, k=10) | 0.8675 | 0.8201 | 0.5250 |
+| MSP (3-class logits, no fit) | 0.5582 | 0.5393 | 0.9167 |

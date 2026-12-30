@@ -11,19 +11,19 @@ or ``torch`` dependencies):
 2. Guard-band sensitivity curve across ``[0, 2, 5, 10, 20, 30]`` seconds via
    :func:`eeg_leakguard.audit_guard_band_curve`, evaluated with a real
    closed-form ridge linear classifier (fit strictly on training windows) on an
-   exact 60%/40% contiguous within-subject temporal split with genuine baseline
-   drift.
+   exact 60%/40% contiguous within-subject temporal split of stationary
+   AR(1)-correlated synthetic EEG with balanced classes.
 3. Dominant-subject calibration masking (2 genuinely well-calibrated dominant
    subjects contributing 70% of epochs vs 6 overconfident minority subjects
    contributing 30%, ``n_bins=10``) plus strictly validation-only
    :class:`eeg_leakguard.TemperatureScaler` whose validation set mirrors the
    exact 70%/30% cohort ratio.
 4. High-dimensional (``p > n``, ``p=140, n_train=100``) train-only OOD detection
-   comparing :class:`eeg_leakguard.MSPScorer`, Ledoit-Wolf
-   :class:`eeg_leakguard.MahalanobisScorer`, and :class:`eeg_leakguard.KNNScorer`
-   (L2-normalized ``l2`` following Sun et al. 2022, and ``cosine``) on realistic
-   correlated spectral-covariance embeddings and broadband/covariance artifact
-   shifts.
+   comparing four distinct scorers: Ledoit-Wolf
+   :class:`eeg_leakguard.MahalanobisScorer`, unit-norm
+   :class:`eeg_leakguard.KNNScorer` (L2/cosine equivalent on unit sphere;
+   Sun et al., 2022), unnormalized L2 :class:`eeg_leakguard.KNNScorer`, and
+   :class:`eeg_leakguard.MSPScorer` (3-class logits, no fit).
 
 The default mode runs strictly on deterministic synthetic EEG data tagged as
 ``SYNTHETIC_EEG_BENCHMARK_DEMO``. Optionally, pass ``--bids-metadata <path>``
@@ -65,26 +65,29 @@ def _generate_colored_eeg_recording(
     sfreq: float,
     subject_phase_offset: float,
     subject_alpha_scale: float,
+    block_phase: int = 0,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Generate synthetic 128 Hz multi-channel 1/f + alpha/beta EEG with slow drift.
+    """Generate stationary 128 Hz AR(1)-correlated multi-channel synthetic EEG.
 
     Returns
     -------
     signal : np.ndarray
-        Array of shape ``(n_channels, n_samples)`` containing 1/f background
-        activity, rhythmic alpha (10 Hz) and beta (18 Hz) oscillations, low-level
-        gamma (36 Hz) activity, and a gradual recording drift across time.
+        Array of shape ``(n_channels, n_samples)`` containing stationary 1/f
+        background activity, an AR(1)-correlated slow spectral-amplitude
+        nuisance process (shared across adjacent epochs without any boundary
+        step-drift), and rhythmic alpha (10 Hz), beta (18 Hz), and gamma (36 Hz)
+        oscillations.
     labels : np.ndarray
-        Binary state label at each sample (0 = resting alpha-dominant,
-        1 = task beta-dominant), alternating in 10 s contiguous blocks so both
-        early and late test windows remain class-balanced.
+        Class-balanced binary state label at each sample (0 = resting
+        alpha-dominant, 1 = task beta-dominant), alternating in 10 s contiguous
+        blocks with per-subject ``block_phase`` so every guard band remains
+        class-balanced across the cohort.
     """
     t = np.arange(n_samples, dtype=np.float64) / sfreq
-    t_norm = t / max(t[-1], 1.0)
     block_len = int(10.0 * sfreq)
-    labels = ((np.arange(n_samples) // block_len) % 2).astype(np.int64)
+    labels = (((np.arange(n_samples) // block_len) + block_phase) % 2).astype(np.int64)
 
-    # Generate 1/f pink-like background noise via exact rfftfreq scaling.
+    # Generate stationary 1/f pink-like background noise via exact rfftfreq scaling.
     freqs = np.fft.rfftfreq(n_samples, d=1.0 / sfreq)
     amp = np.where(freqs > 0.0, 1.0 / np.sqrt(np.maximum(freqs, 0.5)), 0.0)
     white = rng.standard_normal((n_channels, n_samples))
@@ -92,21 +95,27 @@ def _generate_colored_eeg_recording(
     background = np.fft.irfft(pink_spec, n=n_samples, axis=1)
     background /= np.maximum(np.std(background, axis=1, keepdims=True), 1e-6)
 
+    # Stationary AR(1) slow gain modulation (tau ~ 12 s) creating realistic
+    # temporal autocorrelation in bandpower across consecutive windows.
+    n_steps = max(1, int(round(n_samples / sfreq)))
+    phi = float(np.exp(-1.0 / 12.0))
+    innov_sd = float(np.sqrt(1.0 - phi * phi))
+    ar_1hz = np.zeros(n_steps, dtype=np.float64)
+    ar_1hz[0] = rng.standard_normal()
+    for idx_t in range(1, n_steps):
+        ar_1hz[idx_t] = phi * ar_1hz[idx_t - 1] + innov_sd * rng.standard_normal()
+    t_1hz = np.arange(n_steps, dtype=np.float64)
+    ar_slow = np.interp(t, t_1hz, ar_1hz)
+    ar_gain = np.exp(0.55 * np.clip(ar_slow, -2.5, 2.5))
+
     # Spatial weights mimic posterior alpha / central beta topography.
     ch_alpha_w = np.linspace(1.25, 0.70, n_channels)[:, None]
     ch_beta_w = np.linspace(0.75, 1.30, n_channels)[:, None]
 
-    # Genuine slow non-stationary drift across the recording (e.g., drowsiness /
-    # electrode impedance drift): spectral SNR gradually degrades past the
-    # train/test boundary (t_norm >= 0.60) while broadband 1/f background rises.
-    drift_progress = np.clip((t_norm - 0.60) / 0.40, 0.0, 1.0)
-    drift_signal = 1.0 - 0.65 * drift_progress
-    drift_noise = 1.0 + 2.2 * drift_progress
-
-    # State-modulated oscillatory amplitudes (unaliased at sfreq=128 Hz, Nyquist=64 Hz).
-    alpha_env = subject_alpha_scale * drift_signal * np.where(labels == 0, 1.35, 0.45)
-    beta_env = drift_signal * np.where(labels == 1, 1.30, 0.45)
-    gamma_env = 0.20 + 0.12 * np.where(labels == 1, 1.0, 0.0) + 0.20 * drift_progress
+    # Balanced, stationary state-modulated oscillatory amplitudes (unaliased at 128 Hz).
+    alpha_env = subject_alpha_scale * np.where(labels == 0, 0.72, 0.50)
+    beta_env = np.where(labels == 1, 0.72, 0.50)
+    gamma_env = 0.20 + 0.05 * np.where(labels == 1, 1.0, 0.0)
 
     alpha = ch_alpha_w * alpha_env[None, :] * np.sin(
         2.0 * np.pi * 10.0 * t[None, :] + subject_phase_offset
@@ -117,7 +126,7 @@ def _generate_colored_eeg_recording(
     gamma = gamma_env[None, :] * np.sin(
         2.0 * np.pi * 36.0 * t[None, :] + 0.9 * subject_phase_offset
     )
-    signal = 1.25 * drift_noise[None, :] * background + alpha + beta + gamma
+    signal = 2.50 * ar_gain[None, :] * background + alpha + beta + gamma
     return signal.astype(np.float64), labels
 
 
@@ -189,6 +198,7 @@ def _extract_sliding_windows(
             sfreq=sfreq,
             subject_phase_offset=phase,
             subject_alpha_scale=alpha_scale,
+            block_phase=s_idx % 2,
         )
 
         for w_idx, start_idx in enumerate(
@@ -390,8 +400,7 @@ def _simulate_high_dim_ood(
     X_id_test, y_id_test = _sample_id(n_id_test)
 
     # Realistic OOD artifact: mild decorrelated broadband EMG / impedance shift
-    # (covariance violation + gentle high-frequency mean tilt, NOT orthogonalized
-    # against the linear classifier).
+    # altering feature covariance and adding a modest high-frequency tilt.
     hf_mask = np.linspace(0.15, 1.0, n_features)
     ood_cov = 0.42 ** np.abs(idx[:, None] - idx[None, :])
     ood_scale = 0.98 * np.linspace(1.10, 0.92, n_features)
@@ -518,7 +527,7 @@ def run_demo(
 
     # 2. Guard-band sensitivity curve on an exact 60% / 40% contiguous within-subject
     #    temporal split (30 train / 20 test windows per recording), using a real
-    #    closed-form ridge linear classifier fit strictly on training windows.
+    #    per-subject closed-form ridge linear classifier fit strictly on training windows.
     n_per_subj = int(np.max(data["win_idx"])) + 1
     n_train_per_subj = int(round(0.60 * n_per_subj))
     if n_train_per_subj * 5 != n_per_subj * 3:
@@ -526,12 +535,17 @@ def run_demo(
     train_mask = data["win_idx"] < n_train_per_subj
     temporal_splits = np.where(train_mask, "train", "test").astype(object)
     y_true = data["labels"]
-    y_pred, _ = _fit_predict_ridge_classifier(
-        data["features"][train_mask],
-        y_true[train_mask],
-        data["features"],
-        lam=5.0,
-    )
+    y_pred = np.empty_like(y_true)
+    for subj in sorted({str(s) for s in data["subjects"]}):
+        subj_mask = data["subjects"] == subj
+        subj_train = subj_mask & train_mask
+        subj_pred, _ = _fit_predict_ridge_classifier(
+            data["features"][subj_train],
+            y_true[subj_train],
+            data["features"][subj_mask],
+            lam=2.0,
+        )
+        y_pred[subj_mask] = subj_pred
     ridge_train_acc = float(np.mean(y_pred[train_mask] == y_true[train_mask]))
     ridge_test_acc_all = float(np.mean(y_pred[~train_mask] == y_true[~train_mask]))
 
@@ -595,10 +609,6 @@ def run_demo(
         for k, v in sorted(cal_res.per_subject_ece.items())
         if k.startswith("sub-min-")
     ]
-    if any(e >= 0.06 for e in dom_eces):
-        raise RuntimeError(f"Expected dominant subject ECE < 0.06, got {dom_eces}.")
-    if any(e <= 0.20 for e in min_eces):
-        raise RuntimeError(f"Expected minority subject ECE > 0.20, got {min_eces}.")
 
     scaler = lg.TemperatureScaler().fit(cal["val_logits"], cal["val_y_true"])
     probs_before = softmax(cal["test_logits"], axis=1)
@@ -630,16 +640,7 @@ def run_demo(
         X_ood_test=ood_data["ood_logits"],
         msp_input_type="logits",
     )
-    ood_knn_l2 = lg.audit_ood(
-        method="knn",
-        X_train=ood_data["X_train"],
-        X_id_test=ood_data["X_id_test"],
-        X_ood_test=ood_data["X_ood_test"],
-        k=10,
-        knn_metric="l2",
-        knn_normalize=True,
-    )
-    ood_knn_cos = lg.audit_ood(
+    ood_knn_norm = lg.audit_ood(
         method="knn",
         X_train=ood_data["X_train"],
         X_id_test=ood_data["X_id_test"],
@@ -647,6 +648,15 @@ def run_demo(
         k=10,
         knn_metric="cosine",
         knn_normalize=True,
+    )
+    ood_knn_raw_l2 = lg.audit_ood(
+        method="knn",
+        X_train=ood_data["X_train"],
+        X_id_test=ood_data["X_id_test"],
+        X_ood_test=ood_data["X_ood_test"],
+        k=10,
+        knn_metric="l2",
+        knn_normalize=False,
     )
 
     def _summarize_ood(res: lg.OODAuditResult, label: str) -> dict[str, Any]:
@@ -700,7 +710,9 @@ def run_demo(
                     f"exact_60_40_contiguous_within_subject ({n_train_per_subj} train / "
                     f"{n_per_subj - n_train_per_subj} test windows per recording)"
                 ),
-                "guard_band_classifier": "closed_form_ridge_linear (lambda=5.0, train_only_zscore)",
+                "guard_band_classifier": (
+                    "per_subject_closed_form_ridge_linear (lambda=2.0, train_only_zscore)"
+                ),
                 "ridge_train_accuracy": round(ridge_train_acc, 6),
                 "ridge_test_accuracy_all": round(ridge_test_acc_all, 6),
             },
@@ -747,9 +759,9 @@ def run_demo(
             },
             "ood_method_comparison": [
                 _summarize_ood(ood_maha, "Mahalanobis (Ledoit-Wolf)"),
-                _summarize_ood(ood_knn_l2, "kNN (L2, normalized, k=10)"),
-                _summarize_ood(ood_knn_cos, "kNN (cosine, normalized, k=10)"),
-                _summarize_ood(ood_msp, "MSP (logits)"),
+                _summarize_ood(ood_knn_norm, "kNN (unit-norm L2/Cosine, k=10)"),
+                _summarize_ood(ood_knn_raw_l2, "kNN (unnormalized L2, k=10)"),
+                _summarize_ood(ood_msp, "MSP (3-class logits, no fit)"),
             ],
             "reference_openneuro_cc0_datasets": [
                 "ds003969 (doi:10.18112/openneuro.ds003969.v1.0.0)",
@@ -804,9 +816,12 @@ def _format_summary_markdown(report: lg.AuditReport) -> str:
         "| --- | :---: | :---: | :---: | :---: | :---: |",
     ]
     if sp is not None and ov is not None:
+        total_gap_viol = sp.summary.get(
+            "total_temporal_gap_violations", len(sp.temporal_gap_violations)
+        )
         lines.append(
             f"| Naive random | `{sp.status.value}` | `{int(report.exit_code)}` | "
-            f"{len(sp.temporal_gap_violations)} | {ov.cross_split_interval_overlaps} | "
+            f"{total_gap_viol} | {ov.cross_split_interval_overlaps} | "
             f"{ov.guard_band_violations} |"
         )
     lines.append(

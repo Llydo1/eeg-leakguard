@@ -63,6 +63,8 @@ _VALID_SPLITS_CFG_KEYS = frozenset(
         "require_block_disjoint",
         "require_causal_order",
         "causal_split_order",
+        "temporal_group_col",
+        "temporal_group_keys",
     }
 )
 _VALID_OVERLAP_CFG_KEYS = frozenset(
@@ -226,6 +228,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--require-causal-order",
         action="store_true",
         help="Enforce chronological train -> val -> test ordering within each temporal group.",
+    )
+    p_splits.add_argument(
+        "--temporal-group-col",
+        default=None,
+        help="Optional column/key name defining explicit temporal recording groups.",
     )
     _add_common_output_args(p_splits)
 
@@ -1074,6 +1081,33 @@ def _run_splits(
     raw_labels = _resolve_column(
         table, label_col, default_name="label", plural_alias="labels", source_name=src
     )
+    temporal_group_col = cfg.get("temporal_group_col")
+    raw_temporal_group: Any = None
+    if temporal_group_col is not None:
+        tgrp_col_name = str(temporal_group_col)
+        raw_temporal_group = _resolve_column(
+            table,
+            tgrp_col_name,
+            default_name=tgrp_col_name,
+            required=True,
+            source_name=src,
+        )
+    elif cfg.get("temporal_group_keys") is not None:
+        raw_tgrp_cfg = cfg["temporal_group_keys"]
+        if isinstance(raw_tgrp_cfg, str):
+            raw_temporal_group = _resolve_column(
+                table,
+                raw_tgrp_cfg,
+                default_name=raw_tgrp_cfg,
+                required=True,
+                source_name=src,
+            )
+        elif isinstance(raw_tgrp_cfg, (list, tuple, np.ndarray)):
+            raw_temporal_group = raw_tgrp_cfg
+        else:
+            raise ValueError(
+                "Option 'temporal_group_keys' must be a column name string or list of group keys."
+            )
 
     splits_arr = _as_1d_string_array(raw_splits, field_name=split_col)
     subjects_arr = (
@@ -1093,6 +1127,11 @@ def _run_splits(
     labels_arr = (
         None if raw_labels is None else _as_1d_label_array(raw_labels, field_name=label_col)
     )
+    temporal_group_arr = (
+        None
+        if raw_temporal_group is None
+        else _as_1d_string_array(raw_temporal_group, field_name="temporal_group_keys")
+    )
 
     _validate_same_length(
         {
@@ -1102,6 +1141,7 @@ def _run_splits(
             block_col: blocks_arr,
             timestamp_col: timestamps_arr,
             label_col: labels_arr,
+            "temporal_group_keys": temporal_group_arr,
         }
     )
 
@@ -1154,6 +1194,7 @@ def _run_splits(
         timestamps=timestamps_arr,
         labels=labels_arr,
         min_temporal_gap=min_temporal_gap,
+        temporal_group_keys=temporal_group_arr,
         imbalance_ratio_threshold=imbalance_threshold,
         require_subject_disjoint=require_subject_disjoint,
         require_session_disjoint=require_session_disjoint,
@@ -1169,6 +1210,8 @@ def _run_splits(
         "require_session_disjoint": require_session_disjoint,
         "require_block_disjoint": require_block_disjoint,
         "require_causal_order": require_causal_order,
+        "causal_split_order": list(causal_split_order),
+        "temporal_group_col": temporal_group_col,
     }
     return result, echo
 
@@ -1378,6 +1421,7 @@ def _run_calibration(
 
     val_logits: np.ndarray | None = None
     val_y_true: np.ndarray | None = None
+    val_subjects: np.ndarray | None = None
     val_name: str | None = None
     raw_val = cfg.get("val_input")
     if raw_val:
@@ -1387,6 +1431,7 @@ def _run_calibration(
         val_bundle = _load_calibration_bundle(val_path, is_val=True)
         val_logits = val_bundle["logits"]
         val_y_true = val_bundle["y_true"]
+        val_subjects = val_bundle.get("subjects")
 
     n_bins = _as_int_option(cfg.get("n_bins", 15), field_name="n_bins")
     binning = str(cfg.get("binning_strategy", cfg.get("binning", "uniform")))
@@ -1413,6 +1458,7 @@ def _run_calibration(
         subjects=test_bundle["subjects"],
         val_logits=val_logits,
         val_y_true=val_y_true,
+        val_subjects=val_subjects,
         n_bins=n_bins,
         binning_strategy=binning,  # type: ignore[arg-type]
         min_samples_per_subject=min_samples_per_subject,
@@ -1793,6 +1839,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "allow_session_overlap": args.allow_session_overlap,
                     "allow_block_overlap": args.allow_block_overlap,
                     "require_causal_order": args.require_causal_order,
+                    "temporal_group_col": args.temporal_group_col,
                 },
                 fingerprints=fingerprints,
             )

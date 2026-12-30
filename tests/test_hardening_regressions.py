@@ -1,4 +1,4 @@
-"""Regression tests for the Worker 1 hardening pass.
+"""Regression tests for numerical, calibration, overlap, CLI, and schema hardening.
 
 Covers:
 1. Scale-invariant Ledoit-Wolf Mahalanobis (1e-9, 1e-6, 1.0, 1e6, 1e100) +
@@ -272,10 +272,6 @@ def test_overlap_n2000_exact_boundary_speed_and_exactness() -> None:
 
 def test_overlap_reports_non_overlapping_gap_in_guard_band_message() -> None:
     """WINDOW_GUARD_BAND_VIOLATION reports min non-overlapping gap, not negative overlap gap."""
-    starts = np.array([0.0, 2.0, 5.0, 5.5])
-    ends = np.array([4.0, 6.0, 7.0, 6.5])
-    splits = np.array(["train", "test", "train", "test"])
-
     res = audit_window_overlap(
         np.array([0.0, 1.0, 10.0, 12.5]),
         np.array([3.0, 4.0, 12.0, 14.5]),
@@ -289,7 +285,6 @@ def test_overlap_reports_non_overlapping_gap_in_guard_band_message() -> None:
     gb_finding = next(f for f in res.findings if f.code == "WINDOW_GUARD_BAND_VIOLATION")
     assert "0.5" in gb_finding.message
     assert "-2.0" not in gb_finding.message
-    _ = (starts, ends, splits)
 
 
 def test_near_duplicates_overflow_safe_at_1e300() -> None:
@@ -519,3 +514,266 @@ def test_cli_tsv_strict_bool_argparse_exit4_formats_and_main(
         env=env,
     )
     assert proc.stdout.strip() == f"eeg-leakguard {PACKAGE_VERSION}"
+
+
+# ---------------------------------------------------------------------------
+# 7. Pre-v0.2.0 precision hardening regressions
+# ---------------------------------------------------------------------------
+
+
+def test_format_summary_reports_untruncated_gap_total_and_real_schema_id() -> None:
+    """format_summary uses summary.total_temporal_gap_violations (>100) + real schema $id."""
+    from eeg_leakguard.schema import get_audit_report_json_schema
+
+    # 30 train/test samples all within 10 s -> 15 * 15 = 225 violations (> 100 cap)
+    ts = np.arange(30, dtype=np.float64) * 0.1
+    splits = np.array(["train", "test"] * 15)
+    sp = audit_splits(splits=splits, timestamps=ts, min_temporal_gap=10.0)
+    assert len(sp.temporal_gap_violations) == 100
+    assert sp.summary["total_temporal_gap_violations"] == 225
+    assert sp.summary["temporal_gap_violations_truncated"] is True
+
+    rep = AuditReport(splits=sp).finalize()
+    txt = rep.format_summary("text")
+    md = rep.format_summary("markdown")
+    assert "gap_viol=225 (truncated)" in txt
+    assert "gap_viol=225 (truncated)" in md
+
+    schema = get_audit_report_json_schema()
+    assert "eeg-leakguard.org" not in schema["$id"]
+    assert "github.com/Llydo1/eeg-leakguard" in schema["$id"]
+
+
+def test_cli_val_subjects_leakage_and_temporal_group_col(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """CLI forwards val_subjects (exit 2 on leak) and wires --temporal-group-col."""
+    rng = np.random.default_rng(7)
+    test_npz = tmp_path / "cal_test.npz"
+    val_npz = tmp_path / "cal_val.npz"
+    np.savez(
+        test_npz,
+        y_true=rng.integers(0, 2, size=10),
+        logits=rng.normal(0.0, 1.0, size=(10, 2)),
+        subjects=np.array(["s1"] * 5 + ["s2"] * 5),
+    )
+    np.savez(
+        val_npz,
+        y_true=rng.integers(0, 2, size=10),
+        logits=rng.normal(0.0, 1.0, size=(10, 2)),
+        subjects=np.array(["s2"] * 5 + ["s3"] * 5),
+    )
+    rc = cli.main(["audit-calibration", "--input", str(test_npz), "--val-input", str(val_npz)])
+    out = json.loads(capsys.readouterr().out)
+    assert rc == int(ExitCode.LEAKAGE_DETECTED)
+    codes = {f["code"] for f in out["calibration"]["findings"]}
+    assert "CALIBRATION_VAL_TEST_SUBJECT_LEAKAGE" in codes
+
+    # --temporal-group-col splits two recordings apart so min_temporal_gap passes
+    meta_csv = tmp_path / "splits_tgrp.csv"
+    meta_csv.write_text(
+        "split,subject,timestamp,tgrp\n"
+        "train,s1,0.0,g1\n"
+        "test,s2,0.1,g2\n",
+        encoding="utf-8",
+    )
+    rc_grp = cli.main(
+        [
+            "audit-splits",
+            "--input",
+            str(meta_csv),
+            "--min-temporal-gap",
+            "5.0",
+            "--temporal-group-col",
+            "tgrp",
+        ]
+    )
+    assert rc_grp == int(ExitCode.OK)
+    capsys.readouterr()
+
+    # Config with temporal_group_keys + causal_split_order
+    cfg_json = tmp_path / "cfg.json"
+    rev_csv = tmp_path / "rev.csv"
+    rev_csv.write_text(
+        "split,timestamp,tgrp\n"
+        "test,0.0,g1\n"
+        "train,10.0,g1\n",
+        encoding="utf-8",
+    )
+    cfg_json.write_text(
+        json.dumps(
+            {
+                "splits": {
+                    "input": rev_csv.name,
+                    "temporal_group_keys": "tgrp",
+                    "require_causal_order": True,
+                    "causal_split_order": ["test", "train"],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    rc_cfg = cli.main(["audit-all", "--config", str(cfg_json)])
+    assert rc_cfg == int(ExitCode.OK)
+    capsys.readouterr()
+
+
+def test_unified_gap_tolerance_unix_epoch_and_subnormal_ties() -> None:
+    """Relative FP tolerance handles 0.1/0.3, Unix epoch 1.7e9, and exact subnormal ties."""
+    # 1. Classic [0.1, 0.3] with gap=0.2
+    sp_01 = audit_splits(
+        splits=["train", "test"], timestamps=[0.1, 0.3], min_temporal_gap=0.2
+    )
+    assert sp_01.summary["total_temporal_gap_violations"] == 0
+
+    ov_01 = audit_window_overlap(
+        starts=[0.0, 0.3], ends=[0.1, 0.5], splits=["train", "test"], guard_band=0.2
+    )
+    assert ov_01.guard_band_violations == 0
+
+    # 2. Large Unix-epoch timestamps [1.7e9, 1.7e9 + 0.1]
+    t0 = 1.7e9
+    sp_ep = audit_splits(
+        splits=["train", "test"], timestamps=[t0, t0 + 0.1], min_temporal_gap=0.1
+    )
+    assert sp_ep.summary["total_temporal_gap_violations"] == 0
+
+    ov_ep = audit_window_overlap(
+        starts=[t0 - 1.0, t0 + 0.1],
+        ends=[t0, t0 + 1.1],
+        splits=["train", "test"],
+        guard_band=0.1,
+    )
+    assert ov_ep.guard_band_violations == 0
+
+    # 3. Subnormal exact tie (gap == 0.0) MUST still be flagged even at t = 1.0
+    sub_gap = 2.2250738585072014e-308
+    sp_tie = audit_splits(
+        splits=["train", "test"], timestamps=[1.0, 1.0], min_temporal_gap=sub_gap
+    )
+    assert sp_tie.summary["total_temporal_gap_violations"] == 1
+
+    ov_tie = audit_window_overlap(
+        starts=[0.0, 1.0], ends=[1.0, 2.0], splits=["train", "test"], guard_band=sub_gap
+    )
+    assert ov_tie.guard_band_violations == 1
+
+    # 4. any_leakage_detected & any_overlap_detected reflect causal order violation
+    sp_causal = audit_splits(
+        splits=["test", "train"], timestamps=[0.0, 10.0], require_causal_order=True
+    )
+    assert sp_causal.summary["leakage_detected"] is True
+    assert sp_causal.summary["any_leakage_detected"] is True
+    assert sp_causal.summary["any_overlap_detected"] is True
+
+
+def test_overlap_quantization_collapse_warning() -> None:
+    """hash_quantization_decimals collapsing >=50% Volt-scale windows emits WARNING."""
+    rng = np.random.default_rng(19)
+    volt_windows = rng.normal(0.0, 1e-6, size=(10, 16))
+    splits = ["train"] * 5 + ["test"] * 5
+    res = audit_near_duplicates(
+        volt_windows,
+        splits,
+        check_exact_hash=True,
+        hash_quantization_decimals=2,
+    )
+    collapse = [f for f in res.findings if f.code == "OVERLAP_QUANTIZATION_COLLAPSE"]
+    assert len(collapse) == 1
+    assert collapse[0].severity == Severity.WARNING
+
+
+def test_ood_1nn_exact_match_standardize_disparity_and_cov_overflow() -> None:
+    """1-NN exact match works on k=10 & mahalanobis; standardize & overflow guard verified."""
+    rng = np.random.default_rng(29)
+    X_tr = rng.normal(0.0, 1.0, size=(30, 6))
+    X_ood = rng.normal(6.0, 1.0, size=(20, 6))
+
+    # 1. Exact train-test leakage caught on BOTH knn(k=10) and mahalanobis
+    res_knn10 = audit_ood(
+        method="knn", X_train=X_tr, X_id_test=X_tr[:15].copy(), X_ood_test=X_ood, k=10
+    )
+    assert any(f.code == "OOD_TRAIN_TEST_EXACT_MATCH" for f in res_knn10.findings)
+
+    res_maha_dup = audit_ood(
+        method="mahalanobis", X_train=X_tr, X_id_test=X_tr[:15].copy(), X_ood_test=X_ood
+    )
+    assert any(f.code == "OOD_TRAIN_TEST_EXACT_MATCH" for f in res_maha_dup.findings)
+
+    # 2. Mixed-unit features emit OOD_FEATURE_SCALE_DISPARITY when standardize=False
+    X_mix_tr = np.column_stack(
+        [rng.normal(0.0, 1e-6, size=40), rng.normal(0.0, 1e2, size=40)]
+    )
+    X_mix_id = np.column_stack(
+        [rng.normal(0.0, 1e-6, size=30), rng.normal(0.0, 1e2, size=30)]
+    )
+    # OOD shifted only on the Volt-scale feature (5 stds)
+    X_mix_ood = np.column_stack(
+        [rng.normal(5e-6, 1e-6, size=30), rng.normal(0.0, 1e2, size=30)]
+    )
+    res_unstd = audit_ood(
+        method="mahalanobis",
+        X_train=X_mix_tr,
+        X_id_test=X_mix_id,
+        X_ood_test=X_mix_ood,
+        standardize=False,
+    )
+    assert any(f.code == "OOD_FEATURE_SCALE_DISPARITY" for f in res_unstd.findings)
+
+    res_std = audit_ood(
+        method="mahalanobis",
+        X_train=X_mix_tr,
+        X_id_test=X_mix_id,
+        X_ood_test=X_mix_ood,
+        standardize=True,
+    )
+    assert not any(f.code == "OOD_FEATURE_SCALE_DISPARITY" for f in res_std.findings)
+    assert res_std.auroc == pytest.approx(1.0, abs=1e-2)
+
+    # 3. Extreme scale >= 1e150 stores covariance_=None with warning while score() is exact
+    ref = MahalanobisScorer(covariance_method="ledoit_wolf").fit(X_tr)
+    big = MahalanobisScorer(covariance_method="ledoit_wolf").fit(X_tr * 1e160)
+    assert big.covariance_ is None
+    assert any(w["code"] == "OOD_MAHALANOBIS_COV_OVERFLOW" for w in big.warnings_)
+    np.testing.assert_allclose(big.score(X_tr[:5] * 1e160), ref.score(X_tr[:5]), rtol=1e-9)
+
+
+def test_calibration_val_subjects_validation_and_probs_logits_mismatch() -> None:
+    """Reject bad val_subjects combos and warn when probs and logits disagree."""
+    rng = np.random.default_rng(31)
+    logits = rng.normal(0.0, 2.0, size=(12, 3))
+    y = rng.integers(0, 3, size=12)
+    probs_ok = np.exp(logits - logits.max(axis=1, keepdims=True))
+    probs_ok /= probs_ok.sum(axis=1, keepdims=True)
+
+    # 1. Empty val_subjects=[] with val_logits rejected
+    with pytest.raises(ValueError, match="length"):
+        audit_calibration(
+            y,
+            logits=logits,
+            val_logits=logits,
+            val_y_true=y,
+            val_subjects=[],
+        )
+
+    # 2. val_subjects without val_logits rejected
+    with pytest.raises(ValueError, match="val_logits"):
+        audit_calibration(y, logits=logits, val_subjects=["s1"] * 12)
+
+    # 3. Consistent probs + logits agree exactly on NLL via log_softmax
+    res_ok = audit_calibration(
+        y, probs=probs_ok, logits=logits, val_logits=logits, val_y_true=y
+    )
+    assert not any(f.code == "CALIBRATION_PROBS_LOGITS_MISMATCH" for f in res_ok.findings)
+    assert res_ok.temperature_scaling is not None
+    assert res_ok.nll == pytest.approx(res_ok.temperature_scaling.test_nll_before, abs=1e-12)
+
+    # 4. Inconsistent probs + logits emit CALIBRATION_PROBS_LOGITS_MISMATCH WARNING
+    probs_bad = np.full_like(probs_ok, 1.0 / 3.0)
+    res_bad = audit_calibration(
+        y, probs=probs_bad, logits=logits, val_logits=logits, val_y_true=y
+    )
+    mismatch = [f for f in res_bad.findings if f.code == "CALIBRATION_PROBS_LOGITS_MISMATCH"]
+    assert len(mismatch) == 1
+    assert mismatch[0].severity == Severity.WARNING
+

@@ -65,49 +65,65 @@ def _load_report(path: Path) -> dict[str, Any]:
 def _plot_panel_a(ax: plt.Axes, curve: list[dict[str, Any]]) -> None:
     """Panel A: Guard-band sensitivity (affected test windows % vs surviving accuracy)."""
     guards = np.array([float(pt["guard_band"]) for pt in curve])
+    guard_labels = [f"{g:.0f}s" for g in guards]
     affected_pct = np.array([100.0 * float(pt["fraction_affected_eval_windows"]) for pt in curve])
+    surv_n = np.array([int(pt["n_surviving_eval_windows"]) for pt in curve])
     surv_acc = np.array([float(pt["surviving_accuracy"]) for pt in curve])
+    x = np.arange(len(guards))
 
     ax.grid(axis="y", linestyle="-", zorder=0)
     ax.set_axisbelow(True)
     ax.spines["top"].set_visible(False)
 
     bars = ax.bar(
-        guards,
+        x,
         affected_pct,
-        width=2.1,
+        width=0.62,
         color=OI_SKY,
-        alpha=0.55,
+        alpha=0.52,
         edgecolor=OI_BLUE,
-        linewidth=0.7,
+        linewidth=0.75,
         label="Affected test windows (%)",
         zorder=2,
     )
-    for bar, pct in zip(bars, affected_pct, strict=True):
+    for bar, pct, n_left in zip(bars, affected_pct, surv_n, strict=True):
+        if 18.0 <= pct <= 25.0 or 45.0 <= pct <= 65.0:
+            y_pos = pct - 2.2
+            va = "top"
+            color = "#0F172A"
+        elif 25.0 < pct < 45.0:
+            y_pos = 22.0
+            va = "top"
+            color = "#0F172A"
+        else:
+            y_pos = pct + 1.8
+            va = "bottom"
+            color = "#334155"
         ax.text(
             bar.get_x() + bar.get_width() / 2.0,
-            pct + 2.2,
-            f"{pct:.0f}%",
+            y_pos,
+            f"{pct:.0f}%\n(n={n_left})",
             ha="center",
-            va="bottom",
-            fontsize=6.8,
-            color="#334155",
+            va=va,
+            fontsize=6.0,
+            color=color,
+            linespacing=1.05,
         )
 
     ax.set_xlabel("Guard band (seconds)")
     ax.set_ylabel("Affected test windows (%)", color=OI_BLUE)
     ax.tick_params(axis="y", labelcolor=OI_BLUE)
-    ax.set_ylim(0, 102)
-    ax.set_xticks(guards)
-    ax.set_xticklabels([f"{g:.0f}" for g in guards])
-    ax.set_xlim(-2.2, 32.2)
+    ax.set_ylim(0, 108)
+    ax.set_xticks(x)
+    ax.set_xticklabels(guard_labels)
+    ax.set_xlim(-0.55, len(guards) - 0.45)
 
     ax2 = ax.twinx()
     ax2.spines["top"].set_visible(False)
     ax2.spines["left"].set_visible(False)
     ax2.spines["right"].set_color("#CBD5E1")
     ax2.plot(
-        guards,
+        x,
         surv_acc,
         color=OI_VERMILION,
         marker="o",
@@ -116,15 +132,41 @@ def _plot_panel_a(ax: plt.Axes, curve: list[dict[str, Any]]) -> None:
         label="Surviving accuracy (ridge)",
         zorder=4,
     )
-    ax2.axhline(0.50, color=OI_SLATE, linestyle=":", linewidth=0.9, zorder=1)
+    ax2.axhline(
+        0.50,
+        color=OI_SLATE,
+        linestyle=":",
+        linewidth=1.1,
+        label="Chance (0.50)",
+        zorder=1,
+    )
+    ax2.text(
+        len(guards) - 0.48,
+        0.508,
+        "Chance (0.50)",
+        ha="right",
+        va="bottom",
+        fontsize=6.3,
+        color=OI_SLATE,
+        zorder=5,
+        bbox={"facecolor": "#FFFFFF", "edgecolor": "none", "pad": 0.5, "alpha": 0.78},
+    )
     ax2.set_ylabel("Surviving test accuracy", color=OI_VERMILION)
     ax2.tick_params(axis="y", labelcolor=OI_VERMILION)
-    ax2.set_ylim(0.15, 0.95)
+    ax2.set_ylim(0.38, 0.90)
 
     h1, l1 = ax.get_legend_handles_labels()
     h2, l2 = ax2.get_legend_handles_labels()
-    ax.legend(h1 + h2, l1 + l2, loc="upper left", borderpad=0.35)
-    ax.set_title("A. Guard-Band Sensitivity (60/40 Split)", loc="left", pad=10)
+    ax.legend(
+        h1 + h2,
+        l1 + l2,
+        loc="upper center",
+        bbox_to_anchor=(0.5, -0.21),
+        ncol=1,
+        fontsize=6.9,
+        borderpad=0.35,
+    )
+    ax.set_title("A. Guard-Band Sensitivity (AR(1), 60/40)", loc="left", pad=10)
 
 
 def _plot_panel_b(
@@ -169,13 +211,22 @@ def _plot_panel_b(
         zorder=3,
     )
 
-    # Dashed aggregate reference lines (before vs after scaling).
+    # Reference lines explicitly distinguishing Before (T=1.0) vs After (T*).
     ax.axhline(
         float(cal["pooled_ece"]),
         color=OI_TEAL,
         linestyle="--",
         linewidth=1.2,
-        label=f"Pooled ECE ({cal['pooled_ece']:.3f} → {ts['test_ece_after']:.3f})",
+        label=f"Pooled Before (T=1.0): {cal['pooled_ece']:.3f}",
+        zorder=4,
+    )
+    ax.axhline(
+        float(ts["test_ece_after"]),
+        color=OI_TEAL,
+        linestyle=":",
+        linewidth=1.2,
+        alpha=0.9,
+        label=f"Pooled After (T*): {ts['test_ece_after']:.3f}",
         zorder=4,
     )
     ax.axhline(
@@ -183,34 +234,40 @@ def _plot_panel_b(
         color=OI_ORANGE,
         linestyle="-.",
         linewidth=1.3,
-        label=(
-            f"Macro ECE ({cal['subject_macro_ece']:.3f} → "
-            f"{ts['test_subject_macro_ece_after']:.3f})"
-        ),
+        label=f"Macro Before (T=1.0): {cal['subject_macro_ece']:.3f}",
         zorder=4,
     )
     ax.axhline(
         float(ts["test_subject_macro_ece_after"]),
         color=OI_ORANGE,
         linestyle=":",
-        linewidth=1.0,
-        alpha=0.8,
-        zorder=4,
-    )
-    ax.axhline(
-        float(ts["test_ece_after"]),
-        color=OI_TEAL,
-        linestyle=":",
-        linewidth=1.0,
-        alpha=0.8,
+        linewidth=1.2,
+        alpha=0.9,
+        label=f"Macro After (T*): {ts['test_subject_macro_ece_after']:.3f}",
         zorder=4,
     )
 
-    # Visual divider between dominant (70% epochs) and minority (30%) subjects.
+    # Visual divider between dominant (n=420/subj) and minority (n=60/subj) subjects.
     ax.axvline(1.5, color="#94A3B8", linestyle="-", linewidth=0.9, zorder=1)
-    ax.text(0.5, 0.505, "Dom.\n(70%)", ha="center", va="top", fontsize=6.7, color=OI_SLATE)
+    n_dom = cal_cfg.get("epochs_per_dominant_subject", 420)
+    n_min = cal_cfg.get("epochs_per_minority_subject", 60)
     ax.text(
-        4.5, 0.505, "Minority (30% epochs)", ha="center", va="top", fontsize=6.7, color=OI_SLATE
+        0.5,
+        0.505,
+        f"Dom.\n(n={n_dom}/subj)",
+        ha="center",
+        va="top",
+        fontsize=6.3,
+        color=OI_SLATE,
+    )
+    ax.text(
+        4.5,
+        0.505,
+        f"Minority (n={n_min}/subj, 30% epochs)",
+        ha="center",
+        va="top",
+        fontsize=6.3,
+        color=OI_SLATE,
     )
 
     ax.set_xticks(x)
@@ -221,9 +278,9 @@ def _plot_panel_b(
         loc="upper center",
         bbox_to_anchor=(0.5, -0.21),
         ncol=2,
-        fontsize=6.7,
-        columnspacing=0.9,
-        handlelength=1.5,
+        fontsize=6.3,
+        columnspacing=0.8,
+        handlelength=1.6,
         borderpad=0.35,
     )
     ax.set_title("B. Subject-Level vs Pooled Calibration", loc="left", pad=10)
@@ -233,9 +290,9 @@ def _plot_panel_c(ax: plt.Axes, ood_rows: list[dict[str, Any]]) -> None:
     """Panel C: Grouped horizontal bars for AUROC and FPR@95TPR (p=140 > n=100)."""
     short_names = {
         "Mahalanobis (Ledoit-Wolf)": "Mahalanobis\n(Ledoit-Wolf)",
-        "kNN (L2, normalized, k=10)": "kNN L2\n(norm., k=10)",
-        "kNN (cosine, normalized, k=10)": "kNN Cosine\n(norm., k=10)",
-        "MSP (logits)": "MSP\n(logits)",
+        "kNN (unit-norm L2/Cosine, k=10)": "kNN (unit-norm\nL2/Cosine, k=10)",
+        "kNN (unnormalized L2, k=10)": "kNN (unnorm.\nL2, k=10)",
+        "MSP (3-class logits, no fit)": "MSP (3-class\nlogits, no fit)",
     }
     # Display top-to-bottom in descending AUROC order.
     ordered = list(reversed(ood_rows))
@@ -332,7 +389,7 @@ def generate_overview_figure(report_path: Path, out_path: Path, *, dpi: int = 16
         color="#0F172A",
         y=0.96,
     )
-    fig.subplots_adjust(left=0.055, right=0.985, top=0.83, bottom=0.25)
+    fig.subplots_adjust(left=0.055, right=0.985, top=0.83, bottom=0.28)
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_path, dpi=dpi, format="png", facecolor="#FFFFFF")

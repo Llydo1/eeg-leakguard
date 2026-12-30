@@ -28,6 +28,48 @@ _PROB_SUM_TOL: float = 1e-3
 _ZERO_VAR_TRACE_EPS: float = 1e-12
 _LW_DELTA_EPS: float = 1e-15
 _KNN_TARGET_CHUNK_ELEMENTS: int = 4_000_000
+_MAX_EXACT_MATCH_ELEMENTS: int = 2_000_000
+_SCALE_DISPARITY_THRESHOLD: float = 1e3
+
+
+def _count_exact_1nn_matches(
+    X_train: ArrayLike,
+    X_id_test: ArrayLike,
+    *,
+    tol: float = 1e-12,
+) -> tuple[int, float] | None:
+    """Count ID test rows matching a training row at 1-NN distance <= ``tol``.
+
+    Returns ``None`` when ``n_train * n_id_test`` exceeds ``2_000_000`` to keep
+    runtime and memory bounded on very large datasets.
+    """
+    X_tr = _validate_features_2d(X_train, name="X_train")
+    X_id = _validate_features_2d(X_id_test, name="X_id_test")
+    n_train = int(X_tr.shape[0])
+    n_id = int(X_id.shape[0])
+    if n_train * n_id > _MAX_EXACT_MATCH_ELEMENTS:
+        return None
+    if X_tr.shape[1] != X_id.shape[1]:
+        return None
+
+    # Use scale-aware tolerance so exact zero-distance duplicates are always caught
+    # across Volt-scale (1e-6) and extreme-scale (1e100) embeddings without false
+    # matches on tiny distinct Volt-scale vectors.
+    max_abs = float(np.max(np.abs(X_tr)))
+    eff_tol = tol * max_abs if 0.0 < max_abs < 1.0 else (tol * max_abs if max_abs > 1.0 else tol)
+    if not math.isfinite(eff_tol):
+        eff_tol = 0.0
+
+    chunk_size = max(1, min(n_id, max(64, _KNN_TARGET_CHUNK_ELEMENTS // n_train)))
+    n_matches = 0
+    for start in range(0, n_id, chunk_size):
+        stop = min(start + chunk_size, n_id)
+        block = X_id[start:stop]
+        dists = cdist(block, X_tr, metric="euclidean")
+        min_dists = np.min(dists, axis=1)
+        n_matches += int(np.sum(min_dists <= eff_tol))
+
+    return n_matches, float(n_matches) / float(n_id)
 
 
 def _validate_finite_float(
@@ -287,7 +329,9 @@ def compute_ood_metrics(
 
 
 class MSPScorer:
-    """Maximum Softmax Probability OOD scorer (``1 - max_c p_c``, higher is OOD).
+    """Maximum Softmax Probability OOD scorer (Hendrycks & Gimpel, 2017).
+
+    Scores samples as ``1 - max_c p_c`` under the ``higher_is_ood`` convention.
 
     Parameters
     ----------
@@ -359,11 +403,13 @@ class MSPScorer:
 
 
 class MahalanobisScorer:
-    """Regularized Mahalanobis OOD scorer safe for singular and ``p > n`` regimes.
+    """Regularized Mahalanobis OOD scorer (Lee et al., 2018; Ledoit & Wolf, 2004).
 
-    Supports analytical Ledoit-Wolf shrinkage toward a scaled identity target
-    ``mu_tr * I_p`` (Ledoit & Wolf, 2004) and fixed diagonal ridge regularization
-    ``S + eps * I_p``. Fits strictly on ID training representations.
+    Safe for singular and ``p > n`` regimes. Supports analytical Ledoit-Wolf
+    shrinkage toward a scaled identity target ``mu_tr * I_p`` (Ledoit & Wolf,
+    2004) and fixed diagonal ridge regularization ``S + eps * I_p`` for
+    class-conditional or pooled Mahalanobis distance scoring (Lee et al., 2018).
+    Fits strictly on ID training representations.
 
     Parameters
     ----------
@@ -379,6 +425,10 @@ class MahalanobisScorer:
         If ``True`` and ``y_train`` is provided to :meth:`fit`, estimate per-class
         means with a tied regularized covariance matrix and score samples by
         minimum Mahalanobis distance across classes. Otherwise use pooled mean.
+    standardize : bool, default=False
+        If ``True``, apply train-only per-feature z-score standardization prior
+        to covariance estimation (recommended for heterogeneous-unit features such
+        as Volt-scale amplitudes mixed with log-bandpower).
     """
 
     def __init__(
@@ -388,6 +438,7 @@ class MahalanobisScorer:
         shrinkage: float | None = None,
         ridge_eps: float = 1e-4,
         class_conditional: bool = True,
+        standardize: bool = False,
     ) -> None:
         if covariance_method not in ("ledoit_wolf", "ridge"):
             raise ValueError(
@@ -405,6 +456,7 @@ class MahalanobisScorer:
         self.shrinkage = shrink_val
         self.ridge_eps = eps_val
         self.class_conditional = bool(class_conditional)
+        self.standardize = bool(standardize)
 
         self.shrinkage_alpha_: float | None = None
         self.feature_dim_: int | None = None
@@ -413,6 +465,8 @@ class MahalanobisScorer:
         self.classes_: np.ndarray | None = None
         self.means_: np.ndarray | None = None
         self.covariance_: np.ndarray | None = None
+        self.feature_mean_: np.ndarray | None = None
+        self.feature_std_: np.ndarray | None = None
         self.jitter_applied_: bool = False
         self.eigh_fallback_used_: bool = False
         self.warnings_: list[dict[str, Any]] = []
@@ -440,14 +494,55 @@ class MahalanobisScorer:
         MahalanobisScorer
             Fitted scorer instance.
         """
-        X = _validate_features_2d(X_train, name="X_train")
-        n_train, p = X.shape
+        X_raw = _validate_features_2d(X_train, name="X_train")
+        n_train, p = X_raw.shape
 
         warnings_list: list[dict[str, Any]] = []
         jitter_applied = False
         eigh_fallback_used = False
 
         y = _validate_train_labels(y_train, n_samples=n_train) if y_train is not None else None
+
+        # Detect heterogeneous feature scales (compute overflow-safely by per-column max abs)
+        raw_col_max = np.max(np.abs(X_raw), axis=0)
+        safe_col_max = np.where(raw_col_max > 0.0, raw_col_max, 1.0)
+        scaled_for_std = X_raw / safe_col_max[None, :]
+        unit_std = np.std(scaled_for_std, axis=0, ddof=0)
+        nonzero_std_mask = unit_std > 1e-15
+        raw_std = unit_std * safe_col_max
+
+        feature_mean: np.ndarray | None = None
+        feature_std: np.ndarray | None = None
+        if self.standardize:
+            feature_mean = np.mean(X_raw, axis=0)
+            feature_std = np.where(nonzero_std_mask, raw_std, 1.0)
+            X = (X_raw - feature_mean[None, :]) / feature_std[None, :]
+        else:
+            X = X_raw
+            if p >= 2 and int(np.count_nonzero(nonzero_std_mask)) >= 2:
+                nz_stds = raw_std[nonzero_std_mask]
+                max_std = float(np.max(nz_stds))
+                min_std = float(np.min(nz_stds))
+                if min_std > 0.0:
+                    ratio = max_std / min_std
+                    if ratio > _SCALE_DISPARITY_THRESHOLD:
+                        warnings_list.append(
+                            {
+                                "code": "OOD_FEATURE_SCALE_DISPARITY",
+                                "message": (
+                                    f"Training feature standard deviations span a ratio of "
+                                    f"{ratio:.2e} (max={max_std:.3e}, min_nonzero={min_std:.3e}); "
+                                    "unstandardized Mahalanobis shrinkage can suppress small-unit "
+                                    "features. Consider MahalanobisScorer(standardize=True)."
+                                ),
+                                "details": {
+                                    "max_feature_std": max_std,
+                                    "min_nonzero_feature_std": min_std,
+                                    "scale_ratio": ratio,
+                                    "threshold": _SCALE_DISPARITY_THRESHOLD,
+                                },
+                            }
+                        )
 
         if self.class_conditional and y is not None:
             classes = np.unique(y)
@@ -657,18 +752,34 @@ class MahalanobisScorer:
                     }
                 )
 
+        cov_out: np.ndarray | None
         if scale == 1.0:
-            cov_out = sigma_scaled
+            cov_out = sigma_scaled if np.all(np.isfinite(sigma_scaled)) else None
         else:
             scale_sq_out = scale * scale
             if math.isfinite(scale_sq_out):
-                cov_out = scale_sq_out * sigma_scaled
+                cand_cov = scale_sq_out * sigma_scaled
+                cov_out = cand_cov if np.all(np.isfinite(cand_cov)) else None
             else:
-                cov_out = np.full_like(sigma_scaled, np.nan)
+                cov_out = None
+        if cov_out is None:
+            warnings_list.append(
+                {
+                    "code": "OOD_MAHALANOBIS_COV_OVERFLOW",
+                    "message": (
+                        f"Unscaled covariance overflowed float64 at feature scale "
+                        f"{scale:.3e}; stored covariance_=None to avoid NaN/Inf. "
+                        "score() remains exact using scaled precision solves."
+                    ),
+                    "details": {"scale": float(scale)},
+                }
+            )
 
         self.classes_ = classes
         self.means_ = means
         self.covariance_ = cov_out
+        self.feature_mean_ = feature_mean
+        self.feature_std_ = feature_std
         self.shrinkage_alpha_ = shrinkage_alpha
         self.feature_dim_ = int(p)
         self.n_train_ = int(n_train)
@@ -703,6 +814,8 @@ class MahalanobisScorer:
                 f"Expected X with {self.feature_dim_} features (matching fit), "
                 f"got {X_arr.shape[1]}."
             )
+        if self.standardize and self.feature_mean_ is not None and self.feature_std_ is not None:
+            X_arr = (X_arr - self.feature_mean_[None, :]) / self.feature_std_[None, :]
 
         min_sq_dists = np.full(X_arr.shape[0], np.inf, dtype=np.float64)
         for mu_c in self.means_:
@@ -722,7 +835,7 @@ class MahalanobisScorer:
 
 
 class KNNScorer:
-    """Non-parametric k-th nearest-neighbor distance OOD scorer.
+    """Non-parametric k-th nearest-neighbor distance OOD scorer (Sun et al., 2022).
 
     Computes the distance from each test embedding to its ``k``-th nearest
     neighbor in the ID training reference bank (``higher_is_ood``).
@@ -895,6 +1008,7 @@ def audit_ood(
     shrinkage: float | None = None,
     ridge_eps: float = 1e-4,
     class_conditional: bool = True,
+    standardize: bool = False,
     k: int = 10,
     knn_metric: Literal["l2", "cosine"] = "l2",
     knn_normalize: bool = True,
@@ -930,6 +1044,9 @@ def audit_ood(
         Ridge diagonal loading / numerical jitter floor for Mahalanobis.
     class_conditional : bool, default=True
         Use per-class means with shared covariance when ``y_train`` is provided.
+    standardize : bool, default=False
+        Apply train-only per-feature standardization inside
+        :class:`MahalanobisScorer`.
     k : int, default=10
         Neighbor rank when ``method="knn"``.
     knn_metric : {"l2", "cosine"}, default="l2"
@@ -996,6 +1113,7 @@ def audit_ood(
             shrinkage=shrinkage,
             ridge_eps=ridge_eps,
             class_conditional=class_conditional,
+            standardize=standardize,
         )
         maha_scorer.fit(X_train, y_train)
         id_scores = maha_scorer.score(X_id_test)
@@ -1017,6 +1135,7 @@ def audit_ood(
         n_train_out = maha_scorer.n_train_
         method_summary = {
             "class_conditional": bool(class_conditional and y_train is not None),
+            "standardize": bool(standardize),
             "n_classes_fit": int(maha_scorer.means_.shape[0])
             if maha_scorer.means_ is not None
             else 0,
@@ -1071,28 +1190,6 @@ def audit_ood(
                 )
             )
 
-        n_exact_id_matches = int(np.sum(id_scores <= 1e-12))
-        exact_match_frac = float(n_exact_id_matches) / float(id_scores.size)
-        if exact_match_frac >= 0.5:
-            findings.append(
-                Finding(
-                    code="OOD_TRAIN_TEST_EXACT_MATCH",
-                    module="ood",
-                    severity=Severity.WARNING,
-                    category="quality",
-                    message=(
-                        f"{n_exact_id_matches}/{id_scores.size} ({exact_match_frac:.1%}) "
-                        "ID test embeddings have kNN distance <= 1e-12 to X_train, "
-                        "indicating possible train-test duplication or leakage."
-                    ),
-                    details={
-                        "n_exact_matches": n_exact_id_matches,
-                        "n_id_test": int(id_scores.size),
-                        "exact_match_fraction": exact_match_frac,
-                    },
-                )
-            )
-
         feature_dim_out = knn_scorer.feature_dim_
         n_train_out = knn_scorer.n_train_
         method_summary = {
@@ -1102,6 +1199,33 @@ def audit_ood(
             "k_effective": knn_scorer.k_effective_,
             "k_clamped": knn_scorer.k_clamped_,
         }
+
+    # Check exact 1-NN train-test duplication across BOTH mahalanobis and knn
+    # (bounded to n_train * n_id_test <= 2_000_000 so large audits stay fast).
+    if method in ("mahalanobis", "knn") and X_train is not None:
+        exact_res = _count_exact_1nn_matches(X_train, X_id_test, tol=1e-12)
+        if exact_res is not None:
+            n_exact_id_matches, exact_match_frac = exact_res
+            if exact_match_frac >= 0.5:
+                findings.append(
+                    Finding(
+                        code="OOD_TRAIN_TEST_EXACT_MATCH",
+                        module="ood",
+                        severity=Severity.WARNING,
+                        category="quality",
+                        message=(
+                            f"{n_exact_id_matches}/{id_scores.size} ({exact_match_frac:.1%}) "
+                            "ID test embeddings have 1-NN distance <= 1e-12 (relative) to "
+                            "X_train, indicating possible train-test duplication or leakage."
+                        ),
+                        details={
+                            "n_exact_matches": n_exact_id_matches,
+                            "n_id_test": int(id_scores.size),
+                            "exact_match_fraction": exact_match_frac,
+                            "check": "1nn_euclidean",
+                        },
+                    )
+                )
 
     metrics = compute_ood_metrics(id_scores, ood_scores, tpr_level=0.95)
     auroc = float(metrics["auroc"])

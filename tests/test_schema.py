@@ -1,4 +1,4 @@
-"""Comprehensive tests for eeg_leakguard.schema, import hygiene, and Stage 0 contracts."""
+"""Comprehensive tests for eeg_leakguard.schema, import hygiene, and report contracts."""
 
 from __future__ import annotations
 

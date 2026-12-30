@@ -20,13 +20,12 @@ PYTHONPATH=src python experiments/run_biosignal_audit_demo.py --seed 42 --out ex
 python experiments/plot_demo_figures.py
 ```
 
-The demo completes in under one second (`0.4695 s` on the recorded run), verifies strict RFC-8259 round-trip loading via `AuditReport.from_json()`, confirms zero accidental imports of `sklearn`/`mne`/`torch`, writes pretty-printed [`sample_audit_report.json`](sample_audit_report.json) (`57,526 bytes`, schema `1.0.0`, package `0.1.0`), and emits [`sample_audit_summary.md`](sample_audit_summary.md).
+The demo verifies strict RFC-8259 round-trip loading via `AuditReport.from_json()`, confirms zero accidental imports of `sklearn`/`mne`/`torch`, writes pretty-printed [`sample_audit_report.json`](sample_audit_report.json) (schema `1.0.0`, package `0.1.0`), and emits [`sample_audit_summary.md`](sample_audit_summary.md).
 
 ### Sample Stdout
 
 ```text
-Wrote sample_audit_report.json (57526 bytes) | exit_code=2 | data_source=SYNTHETIC_EEG_BENCHMARK_DEMO
-Wrote sample_audit_summary.md
+exit_code=2 | data_source=SYNTHETIC_EEG_BENCHMARK_DEMO
 
 # Sample Audit Summary (`SYNTHETIC_EEG_BENCHMARK_DEMO`)
 - Data source: `SYNTHETIC_EEG_BENCHMARK_DEMO` (seed `42`, `128.0 Hz`, `600` windows)
@@ -35,7 +34,7 @@ Wrote sample_audit_summary.md
 
 ### Auditing Real OpenNeuro `CC0` BIDS Metadata
 
-To audit derived metadata CSV/TSV tables from public `CC0` EEG datasets—such as OpenNeuro `ds003969` (*Meditation vs thinking task*, `doi:10.18112/openneuro.ds003969.v1.0.0`) or `ds004504` (*AD/FTD/Healthy resting-state EEG*, DataCite-resolved `doi:10.18112/openneuro.ds004504.v1.0.8`; latest OpenNeuro snapshot `1.0.9`)—pass `--bids-metadata`:
+To audit derived metadata CSV/TSV tables from public `CC0` EEG datasets—such as OpenNeuro `ds003969` (*Meditation vs thinking task*, `doi:10.18112/openneuro.ds003969.v1.0.0`) or `ds004504` (*AD/FTD/Healthy resting-state EEG*, `doi:10.18112/openneuro.ds004504`)—pass `--bids-metadata`:
 
 ```bash
 PYTHONPATH=src python experiments/run_biosignal_audit_demo.py \
@@ -53,56 +52,58 @@ Summary values below are rounded to 3–4 decimals; full-precision values are st
 
 ### 1. Split Integrity & Window Overlap (`splits`, `overlap`)
 
-Dataset: 12 synthetic subjects, 8 channels, `128.0 Hz` sampling rate (`64.0 Hz` Nyquist — unaliased), `102.0 s` recording per subject, `4.0 s` sliding windows with `2.0 s` stride (`50%` overlap; `600` windows total, `50` per subject). Features are Hann-windowed single-sided `rfftfreq` log bandpower across `delta (1–4 Hz)`, `theta (4–8 Hz)`, `alpha (8–12 Hz)`, `beta (15–28 Hz)`, and `gamma (30–45 Hz)` per channel (`40` features). `min_temporal_gap = 5.0 s`, `guard_band = 2.0 s`, near-duplicate check uses `metric = "pearson"` (`threshold = 0.99`, avoiding log-power DC-offset false positives).
+Dataset: 12 synthetic subjects, 8 channels, `128.0 Hz` sampling rate (`64.0 Hz` Nyquist), `102.0 s` stationary AR(1)-correlated recording per subject, `4.0 s` sliding windows with `2.0 s` stride (`50%` overlap; `600` windows total, `50` per subject). Features are Hann-windowed single-sided `rfftfreq` log bandpower across `delta (1–4 Hz)`, `theta (4–8 Hz)`, `alpha (8–12 Hz)`, `beta (15–28 Hz)`, and `gamma (30–45 Hz)` per channel (`40` features). `min_temporal_gap = 5.0 s`, `guard_band = 2.0 s`, near-duplicate check uses `metric = "pearson"` (`threshold = 0.99`, avoiding log-power DC-offset false positives).
 
 | Split Strategy | Status | `exit_code` | Subject / Session / Block Overlap Pairs | Temporal-Gap Violations | Interval Overlaps | Guard-Band Violations | Exact / Near Duplicates |
 | --- | --- | :---: | :---: | :---: | :---: | :---: | :---: |
-| Naive random epoch split (`420/90/90`) | `fail` | `2` | `3 / 3 / 3` | `100` (`min_gap = 2.0 s`) | `310` (`min_signed_gap = -2.0 s`) | `263` | `0 / 0` (`max_r = 0.9838`) |
+| Naive random epoch split (`420/90/90`) | `fail` | `2` | `3 / 3 / 3` | `537` (`min_gap = 2.0 s`; 100 examples retained) | `269` (`min_signed_gap = -2.0 s`) | `268` | `0 / 0` (`max_r = 0.9742`) |
 | Clean subject-grouped split (`400/100/100`) | `pass` | `0` | `0 / 0 / 0` | `0` | `0` | `0` | `0 / 0` |
+
+Note: total temporal-gap violations (`537`) match total proximity violations (`269` overlapping + `268` non-overlapping guard-band violations).
 
 ### 2. Guard-Band Sensitivity Curve (`audit_guard_band_curve`)
 
-Evaluated with a real closed-form ridge linear classifier (`lambda = 5.0`, train-only z-score standardization, `ridge_train_accuracy = 1.0000`, `ridge_test_accuracy_all = 0.7708`) on an exact **60% / 40% contiguous within-subject temporal split** (`30` train / `20` test windows per recording; `240` total test windows) with class-balanced `10 s` state blocks and genuine slow SNR drift past the `60 s` boundary:
+Evaluated with a per-subject closed-form ridge linear classifier (`lambda = 2.0`, train-only z-score standardization, `ridge_train_accuracy = 0.9972`, `ridge_test_accuracy_all = 0.7333`) on an exact **60% / 40% contiguous within-subject temporal split** (`30` train / `20` test windows per recording; `240` total test windows) with stationary AR(1)-modulated 1/f background noise and balanced `10 s` state blocks (alternating starting phase across subjects so every guard band stays class-balanced):
 
 | Guard Band (s) | Violating Pairs | Affected Test Windows | Fraction Affected | Surviving Test Windows | Surviving Accuracy |
 | :---: | :---: | :---: | :---: | :---: | :---: |
-| `0.0` | `12` | `12` | `5.0%` | `228` | `0.7588` |
-| `2.0` | `36` | `24` | `10.0%` | `216` | `0.7454` |
-| `5.0` | `120` | `48` | `20.0%` | `192` | `0.7135` |
-| `10.0` | `252` | `72` | `30.0%` | `168` | `0.6845` |
-| `20.0` | `792` | `132` | `55.0%` | `108` | `0.5556` |
-| `30.0` | `1632` | `192` | `80.0%` | `48` | `0.2500` |
+| `0.0` | `12` | `12` | `5.0%` | `228` | `0.7281` |
+| `2.0` | `36` | `24` | `10.0%` | `216` | `0.7269` |
+| `5.0` | `120` | `48` | `20.0%` | `192` | `0.7188` |
+| `10.0` | `252` | `72` | `30.0%` | `168` | `0.7381` |
+| `20.0` | `792` | `132` | `55.0%` | `108` | `0.7500` |
+| `30.0` | `1632` | `192` | `80.0%` | `48` | `0.7292` |
 
 ### 3. Subject-Aware Calibration & Validation-Only Temperature Scaling (`calibration`)
 
-Cohort: 2 genuinely well-calibrated dominant subjects contributing `420` epochs each (`840 / 1200 = 70.0%`, `ECE`: `0.0413`, `0.0551`) and 6 overconfident minority subjects contributing `60` epochs each (`360 / 1200 = 30.0%`, `ECE`: `0.2627` to `0.4500`). Both `test` (`840/360`) and `val` (`280/120`) share the exact **`70% / 30%`** dominant/minority ratio; `n_bins = 10` (`>= 6` epochs per bin for every subject); `max_pooled_macro_gap = 0.05`.
+Cohort: 2 genuinely well-calibrated dominant subjects contributing `420` epochs each (`840 / 1200 = 70.0%`, `ECE`: `0.0413`, `0.0490`) and 6 overconfident minority subjects contributing `60` epochs each (`360 / 1200 = 30.0%`, `ECE`: `0.2931` to `0.4134`). Both `test` (`840/360`) and `val` (`280/120`) share the exact **`70% / 30%`** dominant/minority ratio; `n_bins = 10` (`>= 6` epochs per bin for every subject); `max_pooled_macro_gap = 0.05`.
 
-- **Before scaling**: `pooled_ece = 0.0983`, `subject_macro_ece = 0.2778` (`std = 0.1428`, `min = 0.0413`, `max = 0.4500`), `pooled_vs_macro_gap = 0.1795` → emits **`CALIBRATION_POOLED_MACRO_DIVERGENCE`** warning; `brier_score = 0.5551`, `nll = 1.0351`.
-- **Validation-only `TemperatureScaler`** (`fit_split = "val"`, `T* = 2.2889`, `converged = true`):
-  - `val_nll`: `1.0812` → `0.9397` (non-increasing guarantee satisfied)
-  - `test_subject_macro_ece`: `0.2778` → `0.2026`
-  - `test_pooled_ece`: `0.0983` → `0.0916`
-  - `test_nll`: `1.0351` → `0.9316`
-  - `test_brier`: `0.5551` → `0.5492`
-  - `test_top1_accuracy`: `0.6025` → `0.6025` (strictly unchanged)
+- **Before scaling**: `pooled_ece = 0.1116`, `subject_macro_ece = 0.2824` (`std = 0.1418`, `min = 0.0413`, `max = 0.4134`), `pooled_vs_macro_gap = 0.1708` → emits **`CALIBRATION_POOLED_MACRO_DIVERGENCE`** warning; `brier_score = 0.5750`, `nll = 1.1128`.
+- **Validation-only `TemperatureScaler`** (`fit_split = "val"`, `T* = 2.3564`, `converged = true`):
+  - `val_nll`: `1.1032` → `0.9577` (non-increasing guarantee satisfied)
+  - `test_subject_macro_ece`: `0.2824` → `0.1874`
+  - `test_pooled_ece`: `0.1116` → `0.0927`
+  - `test_nll`: `1.1128` → `0.9634`
+  - `test_brier`: `0.5750` → `0.5634`
+  - `test_top1_accuracy`: `0.5933` → `0.5933` (strictly unchanged)
 
-Per-subject post-scaling ECE highlights the fundamental trade-off of a single global temperature: minority subjects improve (`0.2627–0.4500` → `0.1583–0.2405`), while already-calibrated dominant subjects become under-confident (`0.0413` → `0.1785`, `0.0551` → `0.1726`).
+Per-subject post-scaling ECE highlights the fundamental trade-off of a single global temperature: minority subjects improve (`0.2931–0.4134` → `0.1357–0.2470`), while already-calibrated dominant subjects become under-confident (`0.0413` → `0.1409`, `0.0490` → `0.1867`).
 
 ### 4. High-Dimensional (`p > n`) Train-Only OOD Detection (`ood`)
 
-Embeddings: `p = 140` correlated spectral features, `n_train = 100` ID training samples (3 classes, strictly singular MLE covariance), `n_id_test = 120`, `n_ood_test = 120`. OOD samples simulate broadband/covariance-violating artifact shifts without artificial orthogonalization against the MSP classifier. Conventions: `score_direction = "higher_is_ood"`, `fpr95_definition = "fpr_ood_at_95_tpr_id"`, `fit_split = "train"`.
+Embeddings: `p = 140` correlated spectral features, `n_train = 100` ID training samples (3 classes, strictly singular MLE covariance), `n_id_test = 120`, `n_ood_test = 120`. OOD samples simulate broadband/covariance-violating artifact shifts. Conventions: `score_direction = "higher_is_ood"`, `fpr95_definition = "fpr_ood_at_95_tpr_id"`, `fit_split = "train"`.
 
 | Scorer | `feature_dim` | `shrinkage_alpha` | AUROC | AUPRC | FPR@95TPR |
 | --- | :---: | :---: | :---: | :---: | :---: |
-| `Mahalanobis (Ledoit-Wolf)` | `140` | `0.3609` | `0.9944` | `0.9954` | `0.0167` |
-| `kNN (L2, normalized, k=10)` | `140` | — | `0.8400` | `0.8214` | `0.5833` |
-| `kNN (cosine, normalized, k=10)` | `140` | — | `0.8400` | `0.8214` | `0.5833` |
-| `MSP (logits)` | `3` | — | `0.5242` | `0.5072` | `0.9750` |
+| `Mahalanobis (Ledoit-Wolf)` | `140` | `0.3497` | `0.9940` | `0.9944` | `0.0417` |
+| `kNN (unit-norm L2/Cosine, k=10)` | `140` | — | `0.8633` | `0.8549` | `0.5667` |
+| `kNN (unnormalized L2, k=10)` | `140` | — | `0.8675` | `0.8201` | `0.5250` |
+| `MSP (3-class logits, no fit)` | `3` | — | `0.5582` | `0.5393` | `0.9167` |
 
-*Note: For unit-normalized vectors, squared Euclidean distance equals `2 * cosine_distance`, so normalized `kNN (L2)` and `kNN (cosine)` yield strictly identical rank metrics (`AUROC`, `AUPRC`, `FPR@95TPR`).*
+*Note: On unit-normalized vectors, squared Euclidean distance equals `2 * cosine_distance`, so normalized `kNN (L2)` and `kNN (cosine)` are mathematically equivalent and collapsed into a single row alongside unnormalized `kNN (L2)`.*
 
 ## Deterministic Input Fingerprints (SHA-256 Prefix)
 
-- `synthetic_eeg_bandpower_features`: `8b79edcde066...`
-- `synthetic_cal_test_logits`: `4f82bf927d33...`
-- `synthetic_ood_train_embeddings`: `756415766744...`
+- `synthetic_eeg_bandpower_features`: `0f758b81b374...`
+- `synthetic_cal_test_logits`: `7fb022733637...`
+- `synthetic_ood_train_embeddings`: `6742c1801eac...`

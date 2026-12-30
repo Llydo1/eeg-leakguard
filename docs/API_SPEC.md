@@ -22,7 +22,8 @@ Let $N$ be the number of samples, with split assignment $p_i \in \mathcal{P}$ (o
 3. **Temporal-Gap Leakage**:
    - Within each temporal group $g$ (explicit `temporal_group_keys`, or composite `(subject, session, block)`, or a single global group if none given), for cross-split samples $(i, j)$ with $g_i = g_j$ and $p_i \ne p_j$:
      $$\operatorname{gap}(i, j) = |t_i - t_j|$$
-   - A temporal-gap violation occurs iff $\operatorname{gap}(i, j) < \Delta_{\min}$ (`min_temporal_gap > 0`). Sorting timestamps within each group yields exact detection in $O(N \log N + V)$ time (where $V$ is the number of violating pairs) and exact global $\min_{g_i = g_j,\, p_i \ne p_j} |t_i - t_j|$.
+   - A temporal-gap violation occurs iff $\operatorname{gap}(i, j) < \Delta_{\min}$ (`min_temporal_gap > 0`) beyond the relative floating-point tolerance $\varepsilon = 10^{-12}\max(\Delta_{\min}, |t_i|, |t_j|)$ applied **only when** $\operatorname{gap}(i, j) > 0.0$ (so exact ties $\operatorname{gap} = 0.0$ remain flagged even for subnormal thresholds). Sorting timestamps within each group yields exact detection in $O(N \log N + V)$ time (where $V$ is the number of violating pairs) and exact global $\min_{g_i = g_j,\, p_i \ne p_j} |t_i - t_j|$.
+   - **Causal Split Order (optional)**: When `require_causal_order=True`, enforces chronological ordering across `causal_split_order` (default `("train", "val", "test")`) within each temporal group using the same relative gap tolerance helper (`SPLIT_CAUSAL_ORDER_VIOLATION`).
 4. **Class-Structure Diagnostics**:
    - For each split (or train/val partition per fold), let $C_s$ be the number of distinct classes present in `labels`.
    - If $C_s < 2$: record split in `single_class_splits` and emit a `quality` `WARNING` (`SPLIT_SINGLE_CLASS`).
@@ -44,11 +45,11 @@ Let window $i \in \{0, \dots, N-1\}$ have half-open/closed interval $[s_i, e_i]$
    - **Guard-Band Violation** (`leakage` `ERROR`, when $\Delta_{\text{guard}} > 0$): occurs for non-overlapping cross-split pairs satisfying
      $$0 \le d(i, j) < \Delta_{\text{guard}}$$
      Separating $d < 0$ (overlap) from $0 \le d < \Delta_{\text{guard}}$ (guard-band violation) prevents double-counting; total proximity violations equal `cross_split_interval_overlaps + guard_band_violations`. Boundary-touching windows ($d = 0$) are non-overlapping when $\Delta_{\text{guard}} = 0$, and violate any positive guard band $\Delta_{\text{guard}} > 0$.
-   - Computed per group via sweep-line sorted by $s_i$ in $O(N \log N + V)$ time.
+   - Computed per group via sweep-line sorted by $s_i$ with per-split max-heaps in $O(N \log N + V \log N)$ time, using the same relative tolerance $\varepsilon = 10^{-12}\max(\Delta_{\text{guard}}, |t_a|, |t_b|)$ only when the gap is strictly positive.
 
 2. **Exact Content-Hash Duplicates**:
    - Flatten window $x_i$ to a C-contiguous little-endian `float64` vector, canonicalize `-0.0` to `+0.0`, optionally round to `hash_quantization_decimals`, and compute its SHA-256 digest.
-   - Any cross-split pair $(i, j)$ with $p_i \ne p_j$ and identical digest is counted in `exact_duplicate_pairs` (`leakage` `ERROR`).
+   - Any cross-split pair $(i, j)$ with $p_i \ne p_j$ and identical digest is counted in `exact_duplicate_pairs` (`leakage` `ERROR`). If `hash_quantization_decimals` collapses $\ge 50\%$ of non-zero windows to exact zero (e.g., Volt-scale EEG $\sim 10^{-6}\text{ V}$), emits `OVERLAP_QUANTIZATION_COLLAPSE` (`WARNING`).
 
 3. **Cosine & Pearson Near-Duplicates**:
    - **Cosine similarity**:
@@ -56,7 +57,7 @@ Let window $i \in \{0, \dots, N-1\}$ have half-open/closed interval $[s_i, e_i]$
    - **Pearson correlation**: let $\tilde{v}_i = v_i - \bar{v}_i \mathbf{1}_D$ where $\bar{v}_i = \frac{1}{D}\sum_{d=1}^D v_{i,d}$. Then
      $$\operatorname{sim}_{\text{Pearson}}(v_i, v_j) = \frac{\tilde{v}_i^\top \tilde{v}_j}{\|\tilde{v}_i\|_2 \|\tilde{v}_j\|_2} \in [-1, 1]$$
    - A cross-split pair $(i, j)$ with $p_i \ne p_j$ is counted in `near_duplicate_pairs` (`leakage` `ERROR`) iff $\operatorname{sim}(v_i, v_j) \ge \tau$ (default $\tau = 0.99$) and it was not already counted as an exact-hash duplicate when `check_exact_hash=True`. `max_cross_split_similarity` reports the true maximum similarity across all evaluated cross-split pairs.
-   - Pairwise similarities are evaluated in bounded-memory blocks of size `block_size`. Zero-norm (cosine) or zero-variance (Pearson) windows emit a `WARNING` and are excluded from near-duplicate pairing (identical zero windows are still detected by exact hashing).
+   - Pairwise similarities are evaluated in bounded-memory blocks of size `block_size` in $O(N^2 D)$ time. Zero-norm (cosine) or zero-variance (Pearson) windows emit a `WARNING` (`OVERLAP_ZERO_NORM_WINDOWS` / `OVERLAP_ZERO_VARIANCE_WINDOWS`) and are excluded from near-duplicate pairing (identical zero windows are still detected by exact hashing).
 
 4. **Guard-Band Sensitivity Curve (`audit_guard_band_curve`)**:
    - For each $\Delta \in \text{guard\_bands}$, mark every `eval_split` window $i$ as *contaminated* iff $\exists j$ with $g_j = g_i$, $p_j \ne p_i$, and $d(i, j) < \Delta$.
@@ -80,6 +81,9 @@ Given true labels $y_i \in \{0, \dots, C-1\}$ and predicted probability rows $p_
    (Population standard deviation, `ddof=0`, so $|\mathcal{S}_{\text{valid}}| = 1 \implies \sigma_{\text{subj}} = 0.0$.)
    $$\text{pooled\_vs\_macro\_gap} = \left| \operatorname{ECE}_{\text{macro}} - \operatorname{ECE}_{\text{pooled}} \right| \ge 0$$
    When `pooled_vs_macro_gap > max_pooled_macro_gap` (default `0.05`), emit `CALIBRATION_POOLED_MACRO_DIVERGENCE` (`WARNING`, or `ERROR` when `fail_on_pooled_macro_gap=True`) to flag dominant-subject masking under unequal epoch counts.
+   - Per-subject and macro proper scoring rules (`subject_macro_brier`, `subject_macro_nll`) are reported alongside `CALIBRATION_SMALL_SAMPLE_BIAS` whenever any evaluated subject has fewer than `3 * n_bins` samples.
+   - Optional `val_subjects` verifies zero subject overlap between validation (temperature scaling fit) and held-out test sets (`CALIBRATION_VAL_TEST_SUBJECT_LEAKAGE`, `leakage` `ERROR`). Passing `val_subjects` without `val_logits` raises `ValueError`.
+   - When both `probs` and `logits` are supplied and $\max |p - \operatorname{softmax}(z)| > 10^{-2}$, emits `CALIBRATION_PROBS_LOGITS_MISMATCH` (`WARNING`); when consistent, NLL uses exact `log_softmax` so `res.nll` matches `temperature_scaling.test_nll_before`.
 4. **Proper Scoring Rules**:
    - **Multi-class Brier score** (Brier, 1950):
      $$\operatorname{Brier} = \frac{1}{N} \sum_{i=1}^{N} \sum_{c=0}^{C-1} \left(p_{i,c} - \mathbb{1}[y_i = c]\right)^2 \in [0, 2]$$
@@ -117,6 +121,9 @@ Given true labels $y_i \in \{0, \dots, C-1\}$ and predicted probability rows $p_
      Safe for $p > n$ and singular $S$. If $\mu_{\text{tr}} \le 10^{-12}$ (all features zero-variance) or $\hat{\Sigma}_{\text{LW}}$ is numerically non-SPD, add diagonal jitter `ridge_eps * I_p` and emit a `WARNING`.
    - **Ridge covariance** (`covariance_method="ridge"`): $\hat{\Sigma}_{\text{ridge}} = S + \epsilon I_p$ with $\epsilon = \text{ridge\_eps} > 0$.
    - Precision quadratic forms are solved via Cholesky factorization (`scipy.linalg.cho_factor` / `cho_solve`) with symmetric eigendecomposition fallback (`np.linalg.eigh` with eigenvalue floor `ridge_eps`).
+   - Optional `standardize=True` applies train-only per-feature z-score standardization before covariance estimation. When `standardize=False` and `p >= 2` with `max_feature_std / min_nonzero_feature_std > 1e3`, emits `OOD_FEATURE_SCALE_DISPARITY` (`WARNING`).
+   - At extreme scales ($\ge 10^{150}$) where `scale**2` overflows `float64`, `covariance_` is stored as `None` with `OOD_MAHALANOBIS_COV_OVERFLOW` (`WARNING`) while `score()` remains exact via scaled Cholesky/`eigh` solves.
+   - Both `mahalanobis` and `knn` perform a bounded 1-NN Euclidean train-test exact-match check (`n_train * n_id_test <= 2_000_000`), emitting `OOD_TRAIN_TEST_EXACT_MATCH` (`WARNING`) when $\ge 50\%$ of ID test rows match `X_train` within relative tolerance $10^{-12}$.
    - Score:
      $$s_{\text{Maha}}(x) = \min_{c} \sqrt{\max\!\left(0,\, (x - \hat{\mu}_c)^\top \hat{\Sigma}^{-1} (x - \hat{\mu}_c)\right)} \ge 0$$
 3. **kNN Distance (`KNNScorer`)**:
@@ -149,7 +156,7 @@ Let $S_{\text{ID}} = \{s_i^{\text{ID}}\}_{i=1}^{n_{\text{ID}}}$ and $S_{\text{OO
 | `schema` | `fingerprint_mapping` | `mapping: Mapping[str, Any]`, `name: str` | `InputFingerprint` |
 | `schema` | `fingerprint_file` | `path: str \| Path`, `name: str \| None` | `InputFingerprint` (records basename only) |
 | `schema` | `get_audit_report_json_schema` | *(none)* | `dict[str, Any]` (JSON Schema Draft 2020-12) |
-| `splits` | `audit_splits` | `splits (N,)`; opt `subjects`, `sessions`, `blocks`, `timestamps (N,) float`, `labels (N,)`, `min_temporal_gap` | `SplitAuditResult` |
+| `splits` | `audit_splits` | `splits (N,)`; opt `subjects`, `sessions`, `blocks`, `timestamps (N,) float`, `labels (N,)`, `min_temporal_gap`, `temporal_group_keys`, `require_causal_order`, `causal_split_order` | `SplitAuditResult` |
 | `splits` | `audit_cv_splits` | `folds: Sequence[(train_idx, val_idx)]`; opt `n_samples`, `subjects`, `sessions`, `blocks`, `timestamps`, `labels` | `SplitAuditResult` (`n_folds` & `per_fold_summary` populated) |
 | `overlap` | `audit_window_overlap` | `starts (N,) float`, `ends (N,) float`, `splits (N,)`; opt `groups (N,)`, `guard_band >= 0` | `OverlapAuditResult` |
 | `overlap` | `audit_near_duplicates` | `windows (N, ...) float`, `splits (N,)`; `metric`, `threshold`, `check_exact_hash`, `block_size` | `OverlapAuditResult` |
@@ -158,12 +165,12 @@ Let $S_{\text{ID}} = \{s_i^{\text{ID}}\}_{i=1}^{n_{\text{ID}}}$ and $S_{\text{OO
 | `calibration` | `compute_ece` | `y_true (N,) int`, `probs (N, C) \| (N,) float`; `n_bins`, `strategy` | `tuple[float, list[dict[str, Any]]]` |
 | `calibration` | `compute_subject_ece` | `y_true (N,) int`, `probs (N, C) \| (N,) float`, `subjects (N,)` | `dict[str, Any]` (macro ECE, std, min, max, per-subject dict) |
 | `calibration` | `TemperatureScaler` | `.fit(logits_val (N_v, C), y_val (N_v,))`, `.transform(logits (N, C))` | Calibrated `np.ndarray (N, C) float64` |
-| `calibration` | `audit_calibration` | `y_true (N,)`, `probs` or `logits`; opt `subjects`, `val_logits`, `val_y_true`, `max_ece`, `max_pooled_macro_gap` | `CalibrationAuditResult` |
+| `calibration` | `audit_calibration` | `y_true (N,)`, `probs` or `logits`; opt `subjects`, `val_logits`, `val_y_true`, `val_subjects`, `max_ece`, `max_pooled_macro_gap` | `CalibrationAuditResult` |
 | `ood` | `compute_ood_metrics` | `id_scores (N_id,) float`, `ood_scores (N_ood,) float`; `tpr_level=0.95` | `dict[str, Any]` (`auroc`, `auprc`, `fpr_at_95_tpr`, `threshold_at_95_tpr`, stats) |
 | `ood` | `MSPScorer` | `.fit(X_train?, y_train?)`, `.score(X (N, C))` | `np.ndarray (N,) float64` (`higher_is_ood`) |
-| `ood` | `MahalanobisScorer` | `.fit(X_train (N_tr, p), y_train?)`, `.score(X (N, p))` | `np.ndarray (N,) float64` (`higher_is_ood`) |
+| `ood` | `MahalanobisScorer` | `.fit(X_train (N_tr, p), y_train?)`, `.score(X (N, p))`; `standardize=False` | `np.ndarray (N,) float64` (`higher_is_ood`) |
 | `ood` | `KNNScorer` | `.fit(X_train (N_tr, p), y_train?)`, `.score(X (N, p))` | `np.ndarray (N,) float64` (`higher_is_ood`) |
-| `ood` | `audit_ood` | `method`, `X_id_test`, `X_ood_test`, opt `X_train`, `y_train`, thresholds `min_auroc`, `max_fpr95` | `OODAuditResult` |
+| `ood` | `audit_ood` | `method`, `X_id_test`, `X_ood_test`, opt `X_train`, `y_train`, `standardize=False`, thresholds `min_auroc`, `max_fpr95` | `OODAuditResult` |
 | `adapters` | `from_sklearn_cv` | `splitter`, `X`, opt `y`, `groups` | `list[tuple[np.ndarray, np.ndarray]]` (`int64`) |
 | `adapters` | `from_mne_epochs` | `epochs: mne.BaseEpochs`; opt column names, `extract_data` | `dict[str, Any]` (`starts`, `ends`, `timestamps`, `labels`, metadata) |
 | `adapters` | `from_torch_logits` | `logits: torch.Tensor \| ArrayLike`, opt `y_true` | `np.ndarray float64` or `(logits_np, y_np)` |
@@ -176,13 +183,13 @@ Let $S_{\text{ID}} = \{s_i^{\text{ID}}\}_{i=1}^{n_{\text{ID}}}$ and $S_{\text{OO
 
 | Subcommand | Required / Primary Inputs | Supported Formats & Expected Keys/Columns |
 | --- | --- | --- |
-| `eeg-leakguard audit-splits` | `--input` | **CSV / JSON (list of records or column dict) / NPZ**: required `split`; optional `subject`, `session`, `block`, `timestamp`, `label` (overridable via `--*-col`). |
-| `eeg-leakguard audit-overlap` | `--metadata` and/or `--windows` | **Metadata CSV/JSON/NPZ**: `split`, `start`, `end`, opt `group`. **Windows NPZ**: `windows` `(N, ...)`, plus `splits` (if `--metadata` omitted). |
-| `eeg-leakguard audit-calibration` | `--input`, opt `--val-input` | **NPZ** (recommended): `y_true`, and `probs` and/or `logits`, opt `subjects`; `--val-input` (**NPZ / CSV / JSON**) requires `logits`, `y_true`. **CSV/JSON**: `y_true`, opt `subject`, plus `prob_0..prob_{C-1}` or `logit_0..logit_{C-1}` (or `prob`/`logit` for binary). |
+| `eeg-leakguard audit-splits` | `--input` | **CSV / TSV / JSON (list of records or column dict) / NPZ**: required `split`; optional `subject`, `session`, `block`, `timestamp`, `label`, and `--temporal-group-col` (plus `--require-causal-order` and config `causal_split_order` / `temporal_group_keys`). |
+| `eeg-leakguard audit-overlap` | `--metadata` and/or `--windows` | **Metadata CSV/TSV/JSON/NPZ**: `split`, `start`, `end`, opt `group`. **Windows NPZ**: `windows` `(N, ...)`, plus `splits` (if `--metadata` omitted). |
+| `eeg-leakguard audit-calibration` | `--input`, opt `--val-input` | **NPZ** (recommended): `y_true`, and `probs` and/or `logits`, opt `subjects`; `--val-input` (**NPZ / CSV / TSV / JSON**) requires `logits`, `y_true`, and optional `subjects` (forwarded as `val_subjects` for leakage checking). **CSV/TSV/JSON**: `y_true`, opt `subject`, plus `prob_0..prob_{C-1}` or `logit_0..logit_{C-1}` (or `prob`/`logit` for binary). |
 | `eeg-leakguard audit-ood` | `--input` | **NPZ**: required `X_id_test`, `X_ood_test`; `X_train` (required for `mahalanobis`/`knn`), opt `y_train`. |
-| `eeg-leakguard audit-all` | `--config` or per-module flags | **JSON config** with optional sections `"splits"`, `"overlap"`, `"calibration"`, `"ood"`, plus `--strict` and `--out`. |
+| `eeg-leakguard audit-all` | `--config` or per-module flags | **JSON config** with optional sections `"splits"`, `"overlap"`, `"calibration"`, `"ood"`, plus `--strict`, `--format`, `--summary`, and `--out`. |
 
-All subcommands support `--strict` (promotes warnings to failures using the category precedence below) and `--out <path>` (writes UTF-8 RFC-8259 JSON; writes to stdout when omitted). Top-level `--version` prints `eeg-leakguard 0.1.0`.
+All subcommands support `--strict` (promotes warnings to failures using the category precedence below), `--format {json,text,markdown}`, `--summary` (prints human-readable summary to stdout even when `--out` is set), and `--out <path>` (always writes UTF-8 RFC-8259 JSON; writes to stdout when omitted). Top-level `--version` prints `eeg-leakguard 0.1.0`.
 
 ### 3.2 Exit Code Precedence Table
 

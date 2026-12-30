@@ -12,15 +12,15 @@ Lightweight, framework-agnostic auditing for biosignal machine learning pipeline
 
 ## Why `eeg-leakguard`?
 
-Standard ML tooling catches only part of what silently invalidates biosignal evaluations:
+`eeg-leakguard` complements general-purpose splitters and EEG toolboxes by auditing exported pipeline outputs across four failure modes:
 
 | Capability | `sklearn` `GroupKFold` | `MNE-Python` | `eeg-leakguard` |
 | --- | :---: | :---: | :---: |
-| Hierarchical subject / session / block & temporal-gap leakage audit | Splits only (no audit) | No | Yes (BIDS-safe scoping) |
-| Sliding-window overlap, guard-band curve & hash/near-duplicate detection | No | No | Yes (`O(N log N + V)`) |
-| Subject-macro vs pooled ECE + val-only temperature scaling | No | No | Yes (`fit_split="val"`) |
-| Train-only `p > n` OOD detection (Ledoit-Wolf Maha, MSP, kNN) | No | No | Yes (`fit_split="train"`) |
-| Versioned RFC-8259 JSON report + CI exit codes (`0/2/3/4`) | No | No | Yes (SHA-256 fingerprinted) |
+| Hierarchical subject / session / block & temporal-gap leakage audit | Generates grouped splits (does not audit arbitrary exports) | Recording/epoch tooling (no split audit) | BIDS-safe entity & temporal-gap audit |
+| Sliding-window overlap, guard-band curve & hash/near-duplicate detection | Out of scope | Out of scope | Sweep-line `O(N log N + V log N)` + blocked pairwise near-dups |
+| Subject-macro vs pooled ECE + val-only temperature scaling | Out of scope | Out of scope | Subject-macro ECE/Brier/NLL + `fit_split="val"` |
+| Train-only `p > n` OOD detection (Ledoit-Wolf Maha, MSP, kNN) | Out of scope | Out of scope | `fit_split="train"` with standardized option |
+| Versioned RFC-8259 JSON report + CI exit codes (`0/1/2/3/4`) | Out of scope | Out of scope | SHA-256 fingerprinted JSON + Draft 2020-12 schema |
 
 ## Audit Pipeline Architecture
 
@@ -34,14 +34,17 @@ flowchart LR
     C --> F
     D --> F
     E --> F
-    F --> G["CI Exit Code<br/>0 OK | 2 Leak | 3 Quality | 4 Input"]
+    F --> G["CI Exit Code<br/>0 OK | 1 Runtime | 2 Leak | 3 Quality | 4 Input"]
 ```
 
 ## Installation
 
 ```bash
-# Core library + CLI directly from GitHub release v0.1.0 (NumPy + SciPy only)
+# Core library + CLI from release v0.1.0 (NumPy + SciPy only)
 pip install "git+https://github.com/Llydo1/eeg-leakguard.git@v0.1.0"
+
+# Or install latest main (includes pre-v0.2.0 hardening fixes)
+pip install "git+https://github.com/Llydo1/eeg-leakguard.git@main"
 
 # Or clone locally with optional lazy-imported framework adapters
 git clone https://github.com/Llydo1/eeg-leakguard.git
@@ -63,14 +66,19 @@ starts = np.arange(100, dtype=float) * 2.0
 ends = starts + 4.0
 subjects[-1], starts[-1], ends[-1] = "sub-00", 2.0, 6.0  # planted leak
 
+y_test = rng.integers(0, 3, 200)
+y_val = rng.integers(0, 3, 100)
+test_logits = np.eye(3)[y_test] * 2.0 + rng.normal(0.0, 2.0, (200, 3))
+val_logits = np.eye(3)[y_val] * 2.0 + rng.normal(0.0, 2.0, (100, 3))
+
 sp = lg.audit_splits(splits=splits, subjects=subjects, timestamps=starts, min_temporal_gap=5.0)
 ov = lg.audit_overlap(splits=splits, starts=starts, ends=ends, groups=subjects, guard_band=2.0)
 cal = lg.audit_calibration(
-    y_true=rng.integers(0, 3, 200),
-    logits=rng.normal(0.0, 2.0, (200, 3)),
+    y_true=y_test,
+    logits=test_logits,
     subjects=np.repeat([f"sub-{i}" for i in range(4)], [140, 20, 20, 20]),
-    val_logits=rng.normal(0.0, 2.0, (100, 3)),
-    val_y_true=rng.integers(0, 3, 100),
+    val_logits=val_logits,
+    val_y_true=y_val,
     n_bins=10,
 )
 ood = lg.audit_ood(
@@ -94,7 +102,7 @@ Expected output:
 status=fail exit_code=2
 subject_overlaps={'train__test': ['sub-00']}
 interval_overlaps=3 guard_violations=1
-pooled_ece=0.443 macro_ece=0.453 T*=16.522
+pooled_ece=0.202 macro_ece=0.287 T*=2.044
 ood_auroc=1.000 fpr95=0.000 shrink=0.975
 ```
 
@@ -139,6 +147,7 @@ python experiments/run_biosignal_audit_demo.py --seed 42 --out experiments/sampl
 - [Reproducible Demo (`experiments/`)](experiments/README.md) — setup, real stdout snippet, and measured results
 - [Sample Audit Summary](experiments/sample_audit_summary.md) — compact summary of [`sample_audit_report.json`](experiments/sample_audit_report.json)
 - [API & Mathematical Specification](docs/API_SPEC.md) — formulas, signatures, CLI formats, and edge-case policy
+- [References](docs/REFERENCES.md) — verified bibliographic citations and public dataset DOIs
 - [AI Usage Disclosure](docs/ai_disclosure.md) — transparent AI assistance and human verification record
 - [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) · [Citation (`CITATION.cff`)](CITATION.cff)
 

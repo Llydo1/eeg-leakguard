@@ -30,6 +30,20 @@ _MAX_CV_INDEX_OVERLAP_EXAMPLES: int = 100
 _TEMPORAL_GAP_TOL: float = 1e-12
 
 
+def _gap_meets_threshold(gap: float, threshold: float, t_a: float, t_b: float) -> bool:
+    """Return True if ``gap`` meets ``threshold`` with relative FP tolerance.
+
+    Applies ``tol = 1e-12 * max(threshold, |t_a|, |t_b|)`` only when ``gap > 0.0``
+    so exact ties (``gap == 0.0``) remain flagged even for subnormal thresholds.
+    """
+    if gap >= threshold:
+        return True
+    if gap <= 0.0:
+        return False
+    tol = _TEMPORAL_GAP_TOL * max(threshold, abs(t_a), abs(t_b))
+    return gap + tol >= threshold
+
+
 def _split_sort_key(split_name: str) -> tuple[int, str]:
     """Return a deterministic canonical sort key for split names."""
     return (_STANDARD_SPLIT_PRIORITY.get(split_name, 5), split_name)
@@ -248,16 +262,15 @@ def _check_temporal_gaps(
             continue
 
         left = 0
-        gap_tol = _TEMPORAL_GAP_TOL * threshold
         window_split_counts: Counter[str] = Counter()
         for right, pos_r in enumerate(positions):
             t_r = float(timestamps[pos_r])
             sp_r = split_labels[pos_r]
 
-            while (
-                left < right
-                and (t_r - float(timestamps[positions[left]])) + gap_tol >= threshold
-            ):
+            while left < right:
+                t_l = float(timestamps[positions[left]])
+                if not _gap_meets_threshold(t_r - t_l, threshold, t_l, t_r):
+                    break
                 sp_l = split_labels[positions[left]]
                 window_split_counts[sp_l] -= 1
                 if window_split_counts[sp_l] == 0:
@@ -460,7 +473,9 @@ def _check_causal_order(
 
     Within each temporal group, for any split pair ``(earlier, later)`` with
     ``rank(earlier) < rank(later)``, flags violations where
-    ``t_later - t_earlier < min_gap - _TEMPORAL_GAP_TOL``.
+    ``t_later - t_earlier < min_gap`` beyond the relative floating-point tolerance
+    ``1e-12 * max(min_gap, |t_earlier|, |t_later|)`` (applied only when
+    ``t_later - t_earlier > 0.0`` so exact ties are preserved).
     """
     rank_map = {name: idx for idx, name in enumerate(causal_split_order)}
     grouped: dict[tuple[str, ...], dict[str, list[tuple[float, int]]]] = defaultdict(
@@ -489,8 +504,7 @@ def _check_causal_order(
                 later_pts = by_split[sp_later]
                 min_t_later, pos_min_l = min(later_pts, key=lambda x: (x[0], x[1]))
                 delta = min_t_later - max_t_earlier
-                causal_tol = _TEMPORAL_GAP_TOL * req_gap if req_gap > 0.0 else 0.0
-                if delta + causal_tol < req_gap:
+                if not _gap_meets_threshold(delta, req_gap, max_t_earlier, min_t_later):
                     n_violations += 1
                     if len(examples) < max_examples:
                         examples.append(
@@ -820,10 +834,12 @@ def audit_splits(
         or session_overlaps
         or block_overlaps
         or total_temporal_violations > 0
+        or total_causal_violations > 0
     )
 
     summary: dict[str, Any] = {
         "leakage_detected": leakage_detected,
+        "any_leakage_detected": leakage_detected,
         "any_overlap_detected": any_overlap_detected,
         "n_splits": len(ordered_splits),
         "total_subject_overlap_pairs": len(subject_overlaps),

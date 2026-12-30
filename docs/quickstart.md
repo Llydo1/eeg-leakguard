@@ -156,10 +156,10 @@ Create `audit_config.json`:
 Run as a CI gate:
 
 ```bash
-eeg-leakguard audit-all --config audit_config.json --strict --out audit_report.json
+eeg-leakguard audit-all --config audit_config.json --strict --format markdown --summary --out audit_report.json
 ```
 
-Individual subcommands are also available: `audit-splits`, `audit-overlap`, `audit-calibration`, and `audit-ood` (plus `--version`). See [`docs/API_SPEC.md`](API_SPEC.md) for exact column/key conventions and exit-code precedence.
+All subcommands also accept `--format {json,text,markdown}` and `--summary` (`--out` always writes strict RFC-8259 JSON). Individual subcommands are available: `audit-splits`, `audit-overlap`, `audit-calibration`, and `audit-ood` (plus `--version`). See [`docs/API_SPEC.md`](API_SPEC.md) for exact column/key conventions and exit-code precedence.
 
 ## Lazy Framework Adapters
 

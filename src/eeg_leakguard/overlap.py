@@ -26,6 +26,21 @@ _STANDARD_SPLIT_PRIORITY: dict[str, int] = {
     "dev": 3,
     "test": 4,
 }
+_GAP_TOL: float = 1e-12
+
+
+def _gap_meets_threshold(gap: float, threshold: float, t_a: float, t_b: float) -> bool:
+    """Return True if ``gap`` meets ``threshold`` with relative FP tolerance.
+
+    Applies ``tol = 1e-12 * max(threshold, |t_a|, |t_b|)`` only when ``gap > 0.0``
+    so exact ties (``gap == 0.0``) remain flagged even for subnormal thresholds.
+    """
+    if gap >= threshold:
+        return True
+    if gap <= 0.0:
+        return False
+    tol = _GAP_TOL * max(threshold, abs(t_a), abs(t_b))
+    return gap + tol >= threshold
 
 
 def _split_sort_key(split_name: str) -> tuple[int, str]:
@@ -327,7 +342,7 @@ def _sweep_sorted_groups(
                 while heap_a:
                     neg_e_a, idx_a = heap_a[0]
                     e_a = -neg_e_a
-                    if s_b - e_a >= guard_band:
+                    if _gap_meets_threshold(s_b - e_a, guard_band, e_a, s_b):
                         if e_a <= s_b:
                             non_ov_gap = float(s_b - e_a)
                             if non_ov_gap == 0.0:
@@ -378,7 +393,9 @@ def _sweep_sorted_groups(
                                     "signed_gap": float(d),
                                 }
                             )
-                    elif guard_band > 0.0 and d < guard_band:
+                    elif guard_band > 0.0 and not _gap_meets_threshold(
+                        d, guard_band, min(e_a, e_b), max(s_a, s_b)
+                    ):
                         n_guard_violations += 1
                         if min_non_overlapping_gap is None or d < min_non_overlapping_gap:
                             min_non_overlapping_gap = float(d)
@@ -599,18 +616,22 @@ def _compute_exact_window_hashes(
     *,
     quantization_decimals: int | None,
     block_size: int,
-) -> tuple[list[str], np.ndarray]:
-    """Compute canonical SHA-256 digests and integer equivalence IDs per window."""
+) -> tuple[list[str], np.ndarray, int]:
+    """Compute canonical SHA-256 digests, equivalence IDs, and quantized-zero count."""
     n_windows = int(mat.shape[0])
     digests: list[str] = []
     hash_ids = np.empty(n_windows, dtype=np.int64)
     digest_to_id: dict[str, int] = {}
+    n_collapsed_zero = 0
 
     for start in range(0, n_windows, block_size):
         stop = min(start + block_size, n_windows)
         chunk = np.array(mat[start:stop], dtype=np.float64, copy=True)
         if quantization_decimals is not None:
+            was_nonzero = np.any(chunk != 0.0, axis=1)
             chunk = np.round(chunk, decimals=quantization_decimals)
+            is_now_zero = np.all(chunk == 0.0, axis=1)
+            n_collapsed_zero += int(np.count_nonzero(was_nonzero & is_now_zero))
         # Canonicalize IEEE-754 -0.0 to +0.0 after optional rounding
         chunk[chunk == 0.0] = 0.0
         chunk_le = np.ascontiguousarray(chunk, dtype="<f8")
@@ -623,7 +644,7 @@ def _compute_exact_window_hashes(
                 digest_to_id[digest] = hid
             hash_ids[start + offset] = hid
 
-    return digests, hash_ids
+    return digests, hash_ids, n_collapsed_zero
 
 
 def _prepare_normalized_vectors(
@@ -764,9 +785,31 @@ def audit_near_duplicates(
     hash_ids: np.ndarray | None = None
 
     if check_exact_hash:
-        digests, hash_ids = _compute_exact_window_hashes(
+        digests, hash_ids, n_quant_collapsed = _compute_exact_window_hashes(
             mat, quantization_decimals=quant_decimals, block_size=blk_size
         )
+        if quant_decimals is not None and n_windows > 0 and n_quant_collapsed >= 0.5 * n_windows:
+            frac_collapsed = float(n_quant_collapsed) / float(n_windows)
+            findings.append(
+                Finding(
+                    code="OVERLAP_QUANTIZATION_COLLAPSE",
+                    module="overlap",
+                    severity=Severity.WARNING,
+                    category="quality",
+                    message=(
+                        f"hash_quantization_decimals={quant_decimals} collapsed "
+                        f"{n_quant_collapsed}/{n_windows} ({frac_collapsed:.1%}) non-zero "
+                        "window(s) to exact zero; for Volt-scale signals (~1e-6 V), omit "
+                        "rounding or increase decimals."
+                    ),
+                    details={
+                        "hash_quantization_decimals": quant_decimals,
+                        "n_collapsed": int(n_quant_collapsed),
+                        "n_windows": n_windows,
+                        "collapsed_fraction": frac_collapsed,
+                    },
+                )
+            )
         if len(unique_splits) >= 2:
             buckets: dict[str, list[int]] = defaultdict(list)
             for idx, digest in enumerate(digests):

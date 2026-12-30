@@ -1242,10 +1242,16 @@ class AuditReport:
         mod_rows: list[tuple[str, str, str]] = []
         if self.splits is not None:
             s = self.splits
+            total_gap_viol = s.summary.get(
+                "total_temporal_gap_violations", len(s.temporal_gap_violations)
+            )
+            gap_suffix = (
+                " (truncated)" if s.summary.get("temporal_gap_violations_truncated") else ""
+            )
             detail = (
                 f"n={s.n_samples}, subj_ov={len(s.subject_overlaps)}, "
                 f"ses_ov={len(s.session_overlaps)}, blk_ov={len(s.block_overlaps)}, "
-                f"gap_viol={len(s.temporal_gap_violations)}, "
+                f"gap_viol={total_gap_viol}{gap_suffix}, "
                 f"min_gap={_fmt_num(s.min_temporal_gap_observed)}"
             )
             mod_rows.append(("splits", s.status.value.upper(), detail))
@@ -1470,7 +1476,7 @@ def get_audit_report_json_schema() -> dict[str, Any]:
 
     return {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "$id": f"https://eeg-leakguard.org/schemas/audit_report/{SCHEMA_VERSION}.json",
+        "$id": f"https://github.com/Llydo1/eeg-leakguard/schemas/audit_report/{SCHEMA_VERSION}.json",
         "title": "eeg-leakguard AuditReport",
         "description": "Versioned JSON report emitted by eeg-leakguard biosignal ML audits.",
         "type": "object",

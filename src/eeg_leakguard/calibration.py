@@ -209,7 +209,7 @@ def _log_softmax(logits: np.ndarray, *, temperature: float = 1.0) -> np.ndarray:
 
 
 def _compute_brier_score(y_true: np.ndarray, probs: np.ndarray) -> float:
-    """Compute multi-class Brier score ``mean_i sum_c (p_ic - 1[y_i = c])^2`` in ``[0, 2]``."""
+    """Compute multi-class Brier score (Brier, 1950): ``mean_i sum_c (p_ic - 1[y_i = c])^2``."""
     one_hot = np.zeros_like(probs, dtype=np.float64)
     one_hot[np.arange(len(y_true)), y_true] = 1.0
     return float(np.mean(np.sum((probs - one_hot) ** 2, axis=1)))
@@ -239,7 +239,7 @@ def compute_ece(
     n_bins: int = 15,
     strategy: Literal["uniform", "quantile"] = "uniform",
 ) -> tuple[float, list[dict[str, Any]]]:
-    """Compute Expected Calibration Error (ECE) and reliability-bin summaries.
+    """Compute Expected Calibration Error (ECE; Naeini et al., 2015; Guo et al., 2017).
 
     Parameters
     ----------
@@ -716,17 +716,45 @@ def audit_calibration(
         raise ValueError(
             "Held-out test 'logits' must be provided when 'val_logits' is supplied."
         )
+    if val_subjects is not None and val_logits is None:
+        raise ValueError(
+            "'val_subjects' cannot be provided without 'val_logits' and 'val_y_true'."
+        )
 
+    findings: list[Finding] = []
     logits_2d: np.ndarray | None = (
         None if logits is None else _validate_and_promote_logits(logits, name="logits")
     )
-    use_logits_nll = probs is None and logits_2d is not None
+    use_logits_nll = logits_2d is not None
     if probs is not None:
         probs_2d = _validate_and_promote_probs(probs, name="probs")
-        if logits_2d is not None and probs_2d.shape != logits_2d.shape:
-            raise ValueError(
-                f"probs shape {probs_2d.shape} does not match logits shape {logits_2d.shape}."
+        if logits_2d is not None:
+            if probs_2d.shape != logits_2d.shape:
+                raise ValueError(
+                    f"probs shape {probs_2d.shape} does not match logits shape {logits_2d.shape}."
+                )
+            max_prob_diff = float(
+                np.max(np.abs(probs_2d - _softmax(logits_2d, temperature=1.0)))
             )
+            if max_prob_diff > 1e-2:
+                use_logits_nll = False
+                findings.append(
+                    Finding(
+                        code="CALIBRATION_PROBS_LOGITS_MISMATCH",
+                        module="calibration",
+                        severity=Severity.WARNING,
+                        category="quality",
+                        message=(
+                            f"Supplied 'probs' and softmax('logits') differ by up to "
+                            f"{max_prob_diff:.4f} (> 0.01); pre-scaling metrics use 'probs' "
+                            "while temperature scaling uses 'logits'."
+                        ),
+                        details={
+                            "max_abs_diff": max_prob_diff,
+                            "threshold": 1e-2,
+                        },
+                    )
+                )
     else:
         assert logits_2d is not None
         probs_2d = _softmax(logits_2d, temperature=1.0)
@@ -747,8 +775,6 @@ def audit_calibration(
         nll = _compute_nll_from_logits(y, logits_2d, temperature=1.0)
     else:
         nll = _compute_nll_from_probs(y, probs_2d)
-
-    findings: list[Finding] = []
     n_subjects: int | None = None
     subject_macro_ece: float | None = None
     subject_ece_std: float | None = None
@@ -987,9 +1013,6 @@ def audit_calibration(
             test_brier_after=test_brier_after,
             converged=scaler.converged_,
         )
-    elif val_subjects is not None:
-        raw_val_subj = np.asarray(val_subjects)
-        val_subj_list = _validate_subjects(val_subjects, n_samples=int(raw_val_subj.size))
 
     if test_subj_list is not None and val_subj_list is not None:
         overlapping = sorted(set(test_subj_list) & set(val_subj_list))

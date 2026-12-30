@@ -7,7 +7,7 @@ Welcome to the documentation for **`eeg-leakguard` v0.1.0** — a lightweight, N
 | Role | Recommended Starting Points |
 | --- | --- |
 | **ML Engineer / Practitioner** | [Quickstart Guide](quickstart.md) for copy-paste Python API, CLI `audit-all`, and lazy framework adapters (`scikit-learn`, `MNE-Python`, `PyTorch`). |
-| **Researcher / Reviewer** | [API & Mathematical Specification](API_SPEC.md) for exact definitions, edge-case policy, and exit-code precedence; [AI Usage Disclosure](ai_disclosure.md) for development transparency. |
+| **Researcher / Reviewer** | [API & Mathematical Specification](API_SPEC.md) for exact definitions, edge-case policy, and exit-code precedence; [References](REFERENCES.md) for verified citations; [AI Usage Disclosure](ai_disclosure.md) for development transparency. |
 | **Evaluating the Demo** | [Reproducible Demo (`experiments/`)](../experiments/README.md), [Sample Audit Summary](../experiments/sample_audit_summary.md), and the [overview figure](assets/audit_overview.png). |
 | **Contributor** | [Contributing Guide](../CONTRIBUTING.md) and [Changelog](../CHANGELOG.md). |
 

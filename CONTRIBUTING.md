@@ -8,7 +8,7 @@ Thank you for your interest in contributing to `eeg-leakguard`. Contributions of
 - **Zero test contamination**: Calibration scaling fits strictly on validation data; OOD scorers fit strictly on training data.
 - **Determinism**: Any synthetic generator, benchmark, or randomized helper must accept an explicit `seed` and use `numpy.random.default_rng(seed)`.
 - **Data & privacy hygiene**: Never commit raw biosignal binaries (`*.edf`, `*.bdf`, `*.set`, `*.fdt`, `*.fif`, `*.vhdr`, `*.eeg`, `*.cnt`, `*.mat`), private clinical datasets, local absolute paths, emails, or tokens. Keep all test fixtures under 1 MB.
-- **No fabricated citations**: Every bibliographic reference or DOI added to docs, docstrings, or `paper/paper.bib` must be verified against Crossref, OpenAlex, DataCite, arXiv, or the publisher record.
+- **No fabricated citations**: Every bibliographic reference or DOI added to docs, docstrings, or `docs/REFERENCES.md` must be verified against Crossref, OpenAlex, DataCite, arXiv, or the publisher record.
 
 ## Development Setup
 

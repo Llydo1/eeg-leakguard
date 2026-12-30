@@ -426,3 +426,77 @@ def test_from_mne_epochs_validation_errors(monkeypatch: pytest.MonkeyPatch) -> N
     )
     with pytest.raises(ValueError, match="non-finite"):
         from_mne_epochs(nan_data, extract_data=True)
+
+
+def test_from_mne_epochs_real_mne_integration() -> None:
+    """Real MNE-Python EpochsArray integrates cleanly with from_mne_epochs and audits."""
+    mne = pytest.importorskip("mne")
+    pd = pytest.importorskip("pandas")
+
+    sfreq = 128.0
+    n_epochs, n_channels, n_times = 6, 4, 256
+    rng = np.random.default_rng(7)
+    data = rng.normal(0.0, 1e-6, size=(n_epochs, n_channels, n_times))
+    info = mne.create_info(
+        ch_names=[f"EEG{i}" for i in range(n_channels)],
+        sfreq=sfreq,
+        ch_types="eeg",
+    )
+    events = np.column_stack(
+        [
+            np.array([0, 128, 256, 384, 512, 640], dtype=np.int64),
+            np.zeros(n_epochs, dtype=np.int64),
+            np.array([1, 2, 1, 2, 1, 2], dtype=np.int64),
+        ]
+    )
+    metadata = pd.DataFrame(
+        {
+            "subject": ["sub-01", "sub-01", "sub-01", "sub-02", "sub-02", "sub-02"],
+            "session": ["ses-01"] * 6,
+            "block": ["run-01"] * 6,
+            "split": ["train", "train", "test", "test", "test", "test"],
+        }
+    )
+    epochs = mne.EpochsArray(
+        data,
+        info,
+        events=events,
+        tmin=0.0,
+        event_id={"rest": 1, "task": 2},
+        metadata=metadata,
+        verbose=False,
+    )
+
+    extracted = from_mne_epochs(
+        epochs,
+        subject_col="subject",
+        session_col="session",
+        block_col="block",
+        split_col="split",
+        extract_data=True,
+    )
+    assert extracted["sfreq"] == pytest.approx(sfreq)
+    assert extracted["windows"].shape == (n_epochs, n_channels, n_times)
+    assert extracted["windows"].dtype == np.float64
+    assert extracted["starts"].shape == (n_epochs,)
+    assert extracted["ends"].shape == (n_epochs,)
+    assert np.all(extracted["ends"] > extracted["starts"])
+    np.testing.assert_array_equal(extracted["labels"], [1, 2, 1, 2, 1, 2])
+    np.testing.assert_array_equal(
+        extracted["subjects"], ["sub-01", "sub-01", "sub-01", "sub-02", "sub-02", "sub-02"]
+    )
+    np.testing.assert_array_equal(
+        extracted["splits"], ["train", "train", "test", "test", "test", "test"]
+    )
+
+    from eeg_leakguard.splits import audit_splits
+
+    sp = audit_splits(
+        splits=extracted["splits"],
+        subjects=extracted["subjects"],
+        sessions=extracted["sessions"],
+        blocks=extracted["blocks"],
+        timestamps=extracted["timestamps"],
+    )
+    assert sp.subject_overlaps == {"train__test": ["sub-01"]}
+
