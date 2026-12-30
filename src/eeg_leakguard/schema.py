@@ -589,6 +589,14 @@ class OverlapAuditResult:
 
     def __post_init__(self) -> None:
         self.status = _parse_enum(self.status, AuditStatus, field_name="status")
+        if isinstance(self.max_overlap_duration, bool):
+            raise ValueError("max_overlap_duration must be a non-negative finite float.")
+        val = float(self.max_overlap_duration)
+        if not math.isfinite(val) or val < 0.0:
+            raise ValueError(
+                f"max_overlap_duration must be finite and >= 0.0, got {self.max_overlap_duration!r}."
+            )
+        self.max_overlap_duration = val
 
     def to_dict(self, *, sanitize_non_finite: bool = True) -> dict[str, Any]:
         """Serialize to a JSON-compatible dictionary."""

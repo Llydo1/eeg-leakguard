@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Lightweight, framework-agnostic leakage, subject-aware calibration, and OOD auditing for biosignal ML pipelines."
 readme = "README.md"
 requires-python = ">=3.10"
-license = {text = "MIT"}
+license = "MIT"
 authors = [
     {name = "Ngô Trần Anh Quân"},
 ]
@@ -26,7 +26,6 @@ keywords = [
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Science/Research",
-    "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.10",
@@ -48,6 +47,7 @@ torch = ["torch>=2.0"]
 dev = [
     "pytest>=7.4",
     "pytest-cov>=4.1",
+    "hypothesis>=6.80",
     "build>=1.0",
     "ruff>=0.4",
 ]

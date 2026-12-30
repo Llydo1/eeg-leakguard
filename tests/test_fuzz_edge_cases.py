@@ -711,8 +711,7 @@ def test_cli_loader_and_array_coercion_branches(tmp_path: Path) -> None:
     npy_as_npz = tmp_path / "fake.npz"
     with npy_as_npz.open("wb") as handle:
         np.save(handle, np.array([1, 2, 3]))
-    # BUG in cli.py:386: `with np.load(...)` raises TypeError before checking hasattr(archive, "files")
-    with pytest.raises(TypeError, match="context manager"):
+    with pytest.raises(ValueError, match="Expected a .npz archive"):
         cli._load_npz(npy_as_npz)
 
     obj_npz = tmp_path / "obj.npz"

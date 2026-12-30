@@ -383,11 +383,28 @@ def _load_npz(path: Path) -> dict[str, np.ndarray]:
     """Safely load a ``.npz`` archive with ``allow_pickle=False``."""
     _require_file(path)
     try:
-        with np.load(path, allow_pickle=False) as archive:
-            if not hasattr(archive, "files"):
-                raise ValueError(
-                    f"Expected a .npz archive with named arrays, got {path.name!r}."
-                )
+        loaded = np.load(path, allow_pickle=False)
+    except (zipfile.BadZipFile, OSError) as exc:
+        raise ValueError(
+            f"Failed to read NPZ archive {path.name!r}: {type(exc).__name__}."
+        ) from exc
+    except ValueError as exc:
+        msg = str(exc)
+        if "allow_pickle" in msg or "Object arrays" in msg:
+            raise ValueError(
+                f"Failed to read NPZ archive {path.name!r}: "
+                "file is not a valid uncompressed/compressed .npz archive or uses pickle."
+            ) from exc
+        raise ValueError(
+            f"Failed to read NPZ archive {path.name!r}: {type(exc).__name__}."
+        ) from exc
+
+    if not hasattr(loaded, "files"):
+        raise ValueError(
+            f"Expected a .npz archive with named arrays, got {path.name!r}."
+        )
+    try:
+        with loaded as archive:
             if not archive.files:
                 raise ValueError(f"NPZ archive {path.name!r} contains no arrays.")
             arrays: dict[str, np.ndarray] = {}
