@@ -112,7 +112,8 @@ python experiments/run_biosignal_audit_demo.py --seed 42 --out experiments/sampl
     eeg-leakguard audit-all \
       --config audit_config.json \
       --strict \
-      --out audit_report.json
+      --format markdown \
+      --out audit_report.json >> "$GITHUB_STEP_SUMMARY"
   # Fails CI automatically: 0 OK | 2 leakage | 3 quality | 4 input error
 ```
 

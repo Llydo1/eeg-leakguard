@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0.0",
   "package_version": "0.1.0",
-  "timestamp_utc": "2026-12-30T11:51:35Z",
+  "timestamp_utc": "2026-12-30T11:56:37Z",
   "input_fingerprints": [
     {
       "name": "synthetic_eeg_bandpower_features",
@@ -43,7 +43,7 @@
   "config": {
     "data_source": "SYNTHETIC_EEG_BENCHMARK_DEMO",
     "seed": 42,
-    "runtime_seconds": 0.4695,
+    "runtime_seconds": 0.4904,
     "synthetic_eeg_setup": {
       "n_subjects": 12,
       "n_channels": 8,
@@ -1612,6 +1612,7 @@
       "total_session_overlap_pairs": 3,
       "total_block_overlap_pairs": 3,
       "total_temporal_gap_violations": 573,
+      "total_causal_order_violations": 0,
       "temporal_gap_violations_truncated": true,
       "n_single_class_splits": 0,
       "n_class_imbalance_warnings": 0
@@ -1768,7 +1769,7 @@
     "near_duplicate_metric": "pearson",
     "near_duplicate_threshold": 0.99,
     "near_duplicate_pairs": 0,
-    "max_cross_split_similarity": 0.9837919956273357,
+    "max_cross_split_similarity": 0.9837919956273358,
     "near_duplicate_examples": [],
     "guard_band_curve": [
       {
@@ -1838,10 +1839,11 @@
         "module": "overlap",
         "severity": "error",
         "category": "leakage",
-        "message": "Detected 263 non-overlapping cross-split window pair(s) violating guard_band=2.0 (min observed signed gap=-2.0).",
+        "message": "Detected 263 non-overlapping cross-split window pair(s) violating guard_band=2.0 (min observed non-overlapping gap=0.0).",
         "details": {
           "guard_band": 2.0,
           "n_violations": 263,
+          "min_non_overlapping_gap_observed": 0.0,
           "min_signed_gap_observed": -2.0
         }
       }
@@ -1849,6 +1851,7 @@
     "summary": {
       "leakage_detected": true,
       "min_signed_gap_observed": -2.0,
+      "min_non_overlapping_gap_observed": 0.0,
       "total_proximity_violations": 573,
       "n_groups": 12,
       "n_splits": 3,
@@ -1970,6 +1973,8 @@
     "per_subject_ece": {
       "sub-dom-01": {
         "ece": 0.04127519910566703,
+        "brier_score": 0.44770586661773876,
+        "nll": 0.7626209830884599,
         "n_samples": 420,
         "n_classes_present": 3,
         "accuracy": 0.6714285714285714,
@@ -1977,6 +1982,8 @@
       },
       "sub-dom-02": {
         "ece": 0.05506302347443522,
+        "brier_score": 0.41618871155082277,
+        "nll": 0.7034625961167335,
         "n_samples": 420,
         "n_classes_present": 3,
         "accuracy": 0.680952380952381,
@@ -1984,6 +1991,8 @@
       },
       "sub-min-01": {
         "ece": 0.3942914375544768,
+        "brier_score": 0.8873296724802322,
+        "nll": 1.7136290067063293,
         "n_samples": 60,
         "n_classes_present": 3,
         "accuracy": 0.38333333333333336,
@@ -1991,6 +2000,8 @@
       },
       "sub-min-02": {
         "ece": 0.4499653440324078,
+        "brier_score": 0.9506725911192155,
+        "nll": 2.1272172971459167,
         "n_samples": 60,
         "n_classes_present": 3,
         "accuracy": 0.38333333333333336,
@@ -1998,6 +2009,8 @@
       },
       "sub-min-03": {
         "ece": 0.31461698879719474,
+        "brier_score": 0.7855849983336697,
+        "nll": 1.6544573458308016,
         "n_samples": 60,
         "n_classes_present": 3,
         "accuracy": 0.45,
@@ -2005,6 +2018,8 @@
       },
       "sub-min-04": {
         "ece": 0.323804318640469,
+        "brier_score": 0.8459282059764123,
+        "nll": 1.675144708312988,
         "n_samples": 60,
         "n_classes_present": 3,
         "accuracy": 0.45,
@@ -2012,6 +2027,8 @@
       },
       "sub-min-05": {
         "ece": 0.380657255470026,
+        "brier_score": 0.8686936518013966,
+        "nll": 1.7249826941627682,
         "n_samples": 60,
         "n_classes_present": 3,
         "accuracy": 0.4,
@@ -2019,6 +2036,8 @@
       },
       "sub-min-06": {
         "ece": 0.2626867605192586,
+        "brier_score": 0.7159623313981867,
+        "nll": 1.5448121311535568,
         "n_samples": 60,
         "n_classes_present": 3,
         "accuracy": 0.5166666666666667,
@@ -2061,6 +2080,8 @@
       "gap_flagged": true,
       "ece_threshold_exceeded": false,
       "n_subjects_evaluated": 8,
+      "subject_macro_brier": 0.7397582536597094,
+      "subject_macro_nll": 1.4882908453146941,
       "excluded_subjects": [],
       "single_class_subjects": [],
       "temperature_scaled": true
@@ -2073,7 +2094,7 @@
     "fpr95_definition": "fpr_ood_at_95_tpr_id",
     "fit_split": "train",
     "covariance_method": "ledoit_wolf",
-    "shrinkage_alpha": 0.3608551793256291,
+    "shrinkage_alpha": 0.360855179325629,
     "feature_dim": 140,
     "n_train": 100,
     "n_id_test": 120,
@@ -2081,22 +2102,22 @@
     "auroc": 0.9944444444444445,
     "auprc": 0.9953533042918145,
     "fpr_at_95_tpr": 0.016666666666666666,
-    "threshold_at_95_tpr": 13.86455101510396,
+    "threshold_at_95_tpr": 13.864551015103961,
     "id_score_stats": {
-      "min": 10.09661119052847,
-      "max": 14.65110355658542,
+      "min": 10.096611190528472,
+      "max": 14.651103556585422,
       "mean": 12.357686281421593,
-      "std": 0.939552593512048,
+      "std": 0.9395525935120482,
       "median": 12.303755330509006,
-      "q95": 13.866354872523758
+      "q95": 13.86635487252376
     },
     "ood_score_stats": {
       "min": 12.802159655679217,
-      "max": 19.59762876266304,
-      "mean": 16.073023755236626,
-      "std": 1.1184614997940783,
-      "median": 16.14820066176656,
-      "q95": 17.97865448377811
+      "max": 19.597628762663042,
+      "mean": 16.07302375523663,
+      "std": 1.1184614997940787,
+      "median": 16.148200661766566,
+      "q95": 17.978654483778115
     },
     "findings": [],
     "summary": {

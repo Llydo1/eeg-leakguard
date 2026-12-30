@@ -54,3 +54,6 @@ Thumbs.db
 *.swp
 *.swo
 .torch_cache/
+
+# Local AI agent guidelines (kept local, not tracked in public repo)
+AGENTS.md

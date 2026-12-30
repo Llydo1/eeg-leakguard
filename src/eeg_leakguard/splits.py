@@ -248,6 +248,7 @@ def _check_temporal_gaps(
             continue
 
         left = 0
+        gap_tol = _TEMPORAL_GAP_TOL * threshold
         window_split_counts: Counter[str] = Counter()
         for right, pos_r in enumerate(positions):
             t_r = float(timestamps[pos_r])
@@ -255,7 +256,7 @@ def _check_temporal_gaps(
 
             while (
                 left < right
-                and (t_r - float(timestamps[positions[left]])) + _TEMPORAL_GAP_TOL >= threshold
+                and (t_r - float(timestamps[positions[left]])) + gap_tol >= threshold
             ):
                 sp_l = split_labels[positions[left]]
                 window_split_counts[sp_l] -= 1
@@ -488,7 +489,8 @@ def _check_causal_order(
                 later_pts = by_split[sp_later]
                 min_t_later, pos_min_l = min(later_pts, key=lambda x: (x[0], x[1]))
                 delta = min_t_later - max_t_earlier
-                if delta + _TEMPORAL_GAP_TOL < req_gap:
+                causal_tol = _TEMPORAL_GAP_TOL * req_gap if req_gap > 0.0 else 0.0
+                if delta + causal_tol < req_gap:
                     n_violations += 1
                     if len(examples) < max_examples:
                         examples.append(
