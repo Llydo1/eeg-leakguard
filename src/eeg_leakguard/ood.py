@@ -443,10 +443,7 @@ class MahalanobisScorer:
         jitter_applied = False
         eigh_fallback_used = False
 
-        if y_train is not None:
-            y = _validate_train_labels(y_train, n_samples=n_train)
-        else:
-            y = None
+        y = _validate_train_labels(y_train, n_samples=n_train) if y_train is not None else None
 
         if self.class_conditional and y is not None:
             classes = np.unique(y)

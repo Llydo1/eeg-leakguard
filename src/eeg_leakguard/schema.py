@@ -350,8 +350,10 @@ def fingerprint_array(arr: ArrayLike, *, name: str = "array") -> InputFingerprin
         is_all_str = np_arr.dtype.kind == "U" or (
             np_arr.dtype.kind == "O" and all(isinstance(item, str) for item in np_arr.flat)
         )
-        canonical_dtype = "str" if is_all_str else ("bytes" if np_arr.dtype.kind == "S" else "object")
-        header = f"eeg-leakguard:array:v1|{canonical_dtype}|{tuple(shape)}\n".encode("utf-8")
+        canonical_dtype = (
+            "str" if is_all_str else ("bytes" if np_arr.dtype.kind == "S" else "object")
+        )
+        header = f"eeg-leakguard:array:v1|{canonical_dtype}|{tuple(shape)}\n".encode()
         hasher.update(header)
         n_bytes = 0
         for item in np_arr.flat:
@@ -380,7 +382,7 @@ def fingerprint_array(arr: ArrayLike, *, name: str = "array") -> InputFingerprin
     le_dtype = np_arr.dtype.newbyteorder("<") if np_arr.dtype.itemsize > 1 else np_arr.dtype
     contiguous = np.ascontiguousarray(np_arr, dtype=le_dtype)
     canonical_dtype = str(contiguous.dtype)
-    header = f"eeg-leakguard:array:v1|{canonical_dtype}|{tuple(shape)}\n".encode("utf-8")
+    header = f"eeg-leakguard:array:v1|{canonical_dtype}|{tuple(shape)}\n".encode()
     hasher.update(header)
     raw_bytes = contiguous.tobytes(order="C")
     hasher.update(raw_bytes)
@@ -525,7 +527,9 @@ class SplitAuditResult:
                 "per_fold_summary": self.per_fold_summary,
                 "single_class_splits": self.single_class_splits,
                 "class_imbalance_warnings": self.class_imbalance_warnings,
-                "findings": [f.to_dict(sanitize_non_finite=sanitize_non_finite) for f in self.findings],
+                "findings": [
+                    f.to_dict(sanitize_non_finite=sanitize_non_finite) for f in self.findings
+                ],
                 "summary": self.summary,
             },
             strict_finite=not sanitize_non_finite,
@@ -541,12 +545,23 @@ class SplitAuditResult:
                 AuditStatus,
                 field_name="status",
             ),
-            n_samples=_as_int(_require_key(d, "n_samples", cls_name=cls.__name__), field_name="n_samples"),
-            split_counts={str(k): _as_int(v, field_name="split_counts") for k, v in d.get("split_counts", {}).items()},
+            n_samples=_as_int(
+                _require_key(d, "n_samples", cls_name=cls.__name__), field_name="n_samples"
+            ),
+            split_counts={
+                str(k): _as_int(v, field_name="split_counts")
+                for k, v in d.get("split_counts", {}).items()
+            },
             n_folds=_as_optional_int(d.get("n_folds"), field_name="n_folds"),
-            subject_overlaps={str(k): [str(x) for x in v] for k, v in d.get("subject_overlaps", {}).items()},
-            session_overlaps={str(k): [str(x) for x in v] for k, v in d.get("session_overlaps", {}).items()},
-            block_overlaps={str(k): [str(x) for x in v] for k, v in d.get("block_overlaps", {}).items()},
+            subject_overlaps={
+                str(k): [str(x) for x in v] for k, v in d.get("subject_overlaps", {}).items()
+            },
+            session_overlaps={
+                str(k): [str(x) for x in v] for k, v in d.get("session_overlaps", {}).items()
+            },
+            block_overlaps={
+                str(k): [str(x) for x in v] for k, v in d.get("block_overlaps", {}).items()
+            },
             temporal_gap_violations=[dict(x) for x in d.get("temporal_gap_violations", [])],
             min_temporal_gap_observed=_as_optional_float(
                 d.get("min_temporal_gap_observed"), field_name="min_temporal_gap_observed"
@@ -561,7 +576,7 @@ class SplitAuditResult:
 
 @dataclass
 class OverlapAuditResult:
-    """Structured result from window overlap & near-duplicate auditing (:mod:`eeg_leakguard.overlap`).
+    """Structured result from window overlap auditing (:mod:`eeg_leakguard.overlap`).
 
     Captures cross-split sliding-window interval overlaps, guard-band violations,
     exact hash matches, cosine/Pearson near-duplicates, and optional guard-band
@@ -594,7 +609,8 @@ class OverlapAuditResult:
         val = float(self.max_overlap_duration)
         if not math.isfinite(val) or val < 0.0:
             raise ValueError(
-                f"max_overlap_duration must be finite and >= 0.0, got {self.max_overlap_duration!r}."
+                "max_overlap_duration must be finite and >= 0.0, "
+                f"got {self.max_overlap_duration!r}."
             )
         self.max_overlap_duration = val
 
@@ -618,7 +634,9 @@ class OverlapAuditResult:
                 "max_cross_split_similarity": self.max_cross_split_similarity,
                 "near_duplicate_examples": self.near_duplicate_examples,
                 "guard_band_curve": self.guard_band_curve,
-                "findings": [f.to_dict(sanitize_non_finite=sanitize_non_finite) for f in self.findings],
+                "findings": [
+                    f.to_dict(sanitize_non_finite=sanitize_non_finite) for f in self.findings
+                ],
                 "summary": self.summary,
             },
             strict_finite=not sanitize_non_finite,
@@ -630,16 +648,21 @@ class OverlapAuditResult:
         d = _require_mapping(data, cls_name=cls.__name__)
         raw_curve = d.get("guard_band_curve")
         curve = None if raw_curve is None else [dict(x) for x in raw_curve]
-        max_ov = _as_optional_float(d.get("max_overlap_duration", 0.0), field_name="max_overlap_duration")
+        max_ov = _as_optional_float(
+            d.get("max_overlap_duration", 0.0), field_name="max_overlap_duration"
+        )
         return cls(
             status=_parse_enum(
                 _require_key(d, "status", cls_name=cls.__name__),
                 AuditStatus,
                 field_name="status",
             ),
-            n_windows=_as_int(_require_key(d, "n_windows", cls_name=cls.__name__), field_name="n_windows"),
+            n_windows=_as_int(
+                _require_key(d, "n_windows", cls_name=cls.__name__), field_name="n_windows"
+            ),
             cross_split_interval_overlaps=_as_int(
-                d.get("cross_split_interval_overlaps", 0), field_name="cross_split_interval_overlaps"
+                d.get("cross_split_interval_overlaps", 0),
+                field_name="cross_split_interval_overlaps",
             ),
             max_overlap_duration=0.0 if max_ov is None else max_ov,
             overlap_pairs=[dict(x) for x in d.get("overlap_pairs", [])],
@@ -726,15 +749,21 @@ class TemperatureScalingResult:
     def from_dict(cls, data: Mapping[str, Any]) -> TemperatureScalingResult:
         """Deserialize a :class:`TemperatureScalingResult` from a dictionary."""
         d = _require_mapping(data, cls_name=cls.__name__)
-        temp = _as_optional_float(_require_key(d, "temperature", cls_name=cls.__name__), field_name="temperature")
+        temp = _as_optional_float(
+            _require_key(d, "temperature", cls_name=cls.__name__), field_name="temperature"
+        )
         if temp is None or temp <= 0.0:
-            raise ValueError(f"Temperature must be a positive finite float, got {d.get('temperature')!r}.")
+            raise ValueError(
+                f"Temperature must be a positive finite float, got {d.get('temperature')!r}."
+            )
         return cls(
             fit_split=str(d.get("fit_split", "val")),
             temperature=temp,
             val_nll_before=_as_optional_float(d.get("val_nll_before"), field_name="val_nll_before"),
             val_nll_after=_as_optional_float(d.get("val_nll_after"), field_name="val_nll_after"),
-            test_ece_before=_as_optional_float(d.get("test_ece_before"), field_name="test_ece_before"),
+            test_ece_before=_as_optional_float(
+                d.get("test_ece_before"), field_name="test_ece_before"
+            ),
             test_ece_after=_as_optional_float(d.get("test_ece_after"), field_name="test_ece_after"),
             test_subject_macro_ece_before=_as_optional_float(
                 d.get("test_subject_macro_ece_before"), field_name="test_subject_macro_ece_before"
@@ -742,17 +771,23 @@ class TemperatureScalingResult:
             test_subject_macro_ece_after=_as_optional_float(
                 d.get("test_subject_macro_ece_after"), field_name="test_subject_macro_ece_after"
             ),
-            test_nll_before=_as_optional_float(d.get("test_nll_before"), field_name="test_nll_before"),
+            test_nll_before=_as_optional_float(
+                d.get("test_nll_before"), field_name="test_nll_before"
+            ),
             test_nll_after=_as_optional_float(d.get("test_nll_after"), field_name="test_nll_after"),
-            test_brier_before=_as_optional_float(d.get("test_brier_before"), field_name="test_brier_before"),
-            test_brier_after=_as_optional_float(d.get("test_brier_after"), field_name="test_brier_after"),
+            test_brier_before=_as_optional_float(
+                d.get("test_brier_before"), field_name="test_brier_before"
+            ),
+            test_brier_after=_as_optional_float(
+                d.get("test_brier_after"), field_name="test_brier_after"
+            ),
             converged=bool(d.get("converged", True)),
         )
 
 
 @dataclass
 class CalibrationAuditResult:
-    """Structured result from subject-aware calibration auditing (:mod:`eeg_leakguard.calibration`)."""
+    """Structured result from calibration auditing (:mod:`eeg_leakguard.calibration`)."""
 
     status: AuditStatus
     n_samples: int
@@ -800,7 +835,9 @@ class CalibrationAuditResult:
                 "temperature_scaling": None
                 if self.temperature_scaling is None
                 else self.temperature_scaling.to_dict(sanitize_non_finite=sanitize_non_finite),
-                "findings": [f.to_dict(sanitize_non_finite=sanitize_non_finite) for f in self.findings],
+                "findings": [
+                    f.to_dict(sanitize_non_finite=sanitize_non_finite) for f in self.findings
+                ],
                 "summary": self.summary,
             },
             strict_finite=not sanitize_non_finite,
@@ -818,14 +855,26 @@ class CalibrationAuditResult:
                 AuditStatus,
                 field_name="status",
             ),
-            n_samples=_as_int(_require_key(d, "n_samples", cls_name=cls.__name__), field_name="n_samples"),
-            n_classes=_as_int(_require_key(d, "n_classes", cls_name=cls.__name__), field_name="n_classes"),
+            n_samples=_as_int(
+                _require_key(d, "n_samples", cls_name=cls.__name__), field_name="n_samples"
+            ),
+            n_classes=_as_int(
+                _require_key(d, "n_classes", cls_name=cls.__name__), field_name="n_classes"
+            ),
             n_subjects=_as_optional_int(d.get("n_subjects"), field_name="n_subjects"),
             pooled_ece=_as_optional_float(d.get("pooled_ece"), field_name="pooled_ece"),
-            subject_macro_ece=_as_optional_float(d.get("subject_macro_ece"), field_name="subject_macro_ece"),
-            subject_ece_std=_as_optional_float(d.get("subject_ece_std"), field_name="subject_ece_std"),
-            subject_ece_min=_as_optional_float(d.get("subject_ece_min"), field_name="subject_ece_min"),
-            subject_ece_max=_as_optional_float(d.get("subject_ece_max"), field_name="subject_ece_max"),
+            subject_macro_ece=_as_optional_float(
+                d.get("subject_macro_ece"), field_name="subject_macro_ece"
+            ),
+            subject_ece_std=_as_optional_float(
+                d.get("subject_ece_std"), field_name="subject_ece_std"
+            ),
+            subject_ece_min=_as_optional_float(
+                d.get("subject_ece_min"), field_name="subject_ece_min"
+            ),
+            subject_ece_max=_as_optional_float(
+                d.get("subject_ece_max"), field_name="subject_ece_max"
+            ),
             pooled_vs_macro_gap=_as_optional_float(
                 d.get("pooled_vs_macro_gap"), field_name="pooled_vs_macro_gap"
             ),
@@ -875,7 +924,8 @@ class OODAuditResult:
         self.status = _parse_enum(self.status, AuditStatus, field_name="status")
         if self.score_direction != "higher_is_ood":
             raise ValueError(
-                f"OODAuditResult enforces score_direction='higher_is_ood', got {self.score_direction!r}."
+                "OODAuditResult enforces score_direction='higher_is_ood', "
+                f"got {self.score_direction!r}."
             )
         if self.fpr95_definition != "fpr_ood_at_95_tpr_id":
             raise ValueError(
@@ -909,7 +959,9 @@ class OODAuditResult:
                 "threshold_at_95_tpr": self.threshold_at_95_tpr,
                 "id_score_stats": self.id_score_stats,
                 "ood_score_stats": self.ood_score_stats,
-                "findings": [f.to_dict(sanitize_non_finite=sanitize_non_finite) for f in self.findings],
+                "findings": [
+                    f.to_dict(sanitize_non_finite=sanitize_non_finite) for f in self.findings
+                ],
                 "summary": self.summary,
             },
             strict_finite=not sanitize_non_finite,
@@ -932,7 +984,9 @@ class OODAuditResult:
             covariance_method=None
             if d.get("covariance_method") is None
             else str(d["covariance_method"]),
-            shrinkage_alpha=_as_optional_float(d.get("shrinkage_alpha"), field_name="shrinkage_alpha"),
+            shrinkage_alpha=_as_optional_float(
+                d.get("shrinkage_alpha"), field_name="shrinkage_alpha"
+            ),
             feature_dim=_as_optional_int(d.get("feature_dim"), field_name="feature_dim"),
             n_train=_as_int(d.get("n_train", 0), field_name="n_train"),
             n_id_test=_as_int(d.get("n_id_test", 0), field_name="n_id_test"),
@@ -989,7 +1043,12 @@ class AuditReport:
                 f"expected major version {expected_major}.x.y."
             )
 
-    def _module_results(self) -> tuple[SplitAuditResult | OverlapAuditResult | CalibrationAuditResult | OODAuditResult, ...]:
+    def _module_results(
+        self,
+    ) -> tuple[
+        SplitAuditResult | OverlapAuditResult | CalibrationAuditResult | OODAuditResult,
+        ...,
+    ]:
         """Return all populated sub-module results in canonical order."""
         results = []
         for mod in (self.splits, self.overlap, self.calibration, self.ood):
@@ -1050,11 +1109,13 @@ class AuditReport:
         """Compute deterministic :class:`ExitCode` with strict precedence.
 
         Precedence order:
-        1. ``INPUT_VALIDATION_ERROR (4)``: validation finding at ``ERROR`` (or ``WARNING`` if ``strict``).
-        2. ``LEAKAGE_DETECTED (2)``: ``splits``/``overlap`` failure or ``leakage`` finding at ``ERROR``
-           (or ``WARN``/``WARNING`` if ``strict``).
-        3. ``QUALITY_THRESHOLD_FAILED (3)``: ``calibration``/``ood`` failure, ``quality`` finding at
-           ``ERROR`` (or ``WARN``/``WARNING`` if ``strict``), or any remaining ``WARNING`` if ``strict``.
+        1. ``INPUT_VALIDATION_ERROR (4)``: validation finding at ``ERROR`` (or ``WARNING``
+           if ``strict``).
+        2. ``LEAKAGE_DETECTED (2)``: ``splits``/``overlap`` failure or ``leakage`` finding at
+           ``ERROR`` (or ``WARN``/``WARNING`` if ``strict``).
+        3. ``QUALITY_THRESHOLD_FAILED (3)``: ``calibration``/``ood`` failure, ``quality`` finding
+           at ``ERROR`` (or ``WARN``/``WARNING`` if ``strict``), or any remaining ``WARNING``
+           if ``strict``.
         4. ``RUNTIME_ERROR (1)``: any remaining ``ERROR`` finding (e.g., ``category="runtime"``).
         5. ``OK (0)``: clean audit.
 

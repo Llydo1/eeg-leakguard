@@ -80,9 +80,8 @@ def _validate_1d_categorical(
         )
     if np_arr.dtype.kind == "c":
         raise ValueError(f"{name} cannot contain complex values.")
-    if np_arr.dtype.kind == "f":
-        if not np.all(np.isfinite(np_arr)):
-            raise ValueError(f"{name} must not contain NaN or Inf values.")
+    if np_arr.dtype.kind == "f" and not np.all(np.isfinite(np_arr)):
+        raise ValueError(f"{name} must not contain NaN or Inf values.")
     if np_arr.dtype.kind == "O":
         items = np_arr.tolist()
         out: list[str] = []
@@ -396,10 +395,7 @@ def _make_overlap_finding(
     )
     severity = Severity.ERROR if require_disjoint else Severity.WARNING
     plural_key = f"{entity_kind}s"
-    if fold is not None:
-        prefix = f"Fold {fold}: "
-    else:
-        prefix = ""
+    prefix = f"Fold {fold}: " if fold is not None else ""
     if require_disjoint:
         message = (
             f"{prefix}{entity_kind.capitalize()}(s) {overlaps} appear in both "
@@ -817,7 +813,11 @@ def audit_cv_splits(
     validated_folds: list[tuple[np.ndarray, np.ndarray]] = []
     max_seen_idx = -1
     for k, fold_item in enumerate(folds):
-        if isinstance(fold_item, (str, bytes)) or not isinstance(fold_item, Sequence) or len(fold_item) != 2:
+        if (
+            isinstance(fold_item, (str, bytes))
+            or not isinstance(fold_item, Sequence)
+            or len(fold_item) != 2
+        ):
             raise ValueError(
                 f"Fold {k} must be a 2-tuple (train_idx, val_idx), got {type(fold_item).__name__}."
             )
@@ -827,8 +827,12 @@ def audit_cv_splits(
         max_seen_idx = max(max_seen_idx, int(np.max(train_idx)), int(np.max(val_idx)))
 
     if n_samples is not None:
-        if isinstance(n_samples, (bool, np.bool_)) or not isinstance(n_samples, (int, np.integer)):
-            raise ValueError(f"n_samples must be a positive integer, got {type(n_samples).__name__}.")
+        if isinstance(n_samples, (bool, np.bool_)) or not isinstance(
+            n_samples, (int, np.integer)
+        ):
+            raise ValueError(
+                f"n_samples must be a positive integer, got {type(n_samples).__name__}."
+            )
         resolved_n = int(n_samples)
         if resolved_n <= 0:
             raise ValueError(f"n_samples must be positive, got {resolved_n}.")
@@ -989,8 +993,20 @@ def audit_cv_splits(
         fold_blk_overlaps: list[str] = []
 
         for entity_kind, keys, target_dict, fold_bucket, require_disjoint in (
-            ("subject", subj_keys, subject_overlaps, fold_subj_overlaps, bool(require_subject_disjoint)),
-            ("session", ses_keys, session_overlaps, fold_ses_overlaps, bool(require_session_disjoint)),
+            (
+                "subject",
+                subj_keys,
+                subject_overlaps,
+                fold_subj_overlaps,
+                bool(require_subject_disjoint),
+            ),
+            (
+                "session",
+                ses_keys,
+                session_overlaps,
+                fold_ses_overlaps,
+                bool(require_session_disjoint),
+            ),
             ("block", blk_keys, block_overlaps, fold_blk_overlaps, bool(require_block_disjoint)),
         ):
             if keys is None:

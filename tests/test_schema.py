@@ -22,7 +22,6 @@ from eeg_leakguard.schema import (
     CalibrationAuditResult,
     ExitCode,
     Finding,
-    InputFingerprint,
     OODAuditResult,
     OverlapAuditResult,
     Severity,
@@ -244,7 +243,9 @@ def test_deterministic_fingerprinting(tmp_path: Path) -> None:
 
     # String / object arrays fingerprint deterministically without hash-seed dependence
     fp_s1 = fingerprint_array(["sub-01", "sub-02", "sub-03"], name="subjects")
-    fp_s2 = fingerprint_array(np.array(["sub-01", "sub-02", "sub-03"], dtype=object), name="subjects")
+    fp_s2 = fingerprint_array(
+        np.array(["sub-01", "sub-02", "sub-03"], dtype=object), name="subjects"
+    )
     assert fp_s1.sha256 == fp_s2.sha256
 
     # Mapping key-order invariance
@@ -424,20 +425,17 @@ def _validate_against_schema_node(value: Any, node: dict[str, Any], defs: dict[s
         types = [expected_type] if isinstance(expected_type, str) else list(expected_type)
         matched = False
         for t in types:
-            if t == "null" and value is None:
-                matched = True
-            elif t == "boolean" and isinstance(value, bool):
-                matched = True
-            elif t == "integer" and isinstance(value, int) and not isinstance(value, bool):
+            if (
+                (t == "null" and value is None)
+                or (t == "boolean" and isinstance(value, bool))
+                or (t == "integer" and isinstance(value, int) and not isinstance(value, bool))
+                or (t == "string" and isinstance(value, str))
+                or (t == "array" and isinstance(value, list))
+                or (t == "object" and isinstance(value, dict))
+            ):
                 matched = True
             elif t == "number" and isinstance(value, (int, float)) and not isinstance(value, bool):
                 matched = math.isfinite(float(value))
-            elif t == "string" and isinstance(value, str):
-                matched = True
-            elif t == "array" and isinstance(value, list):
-                matched = True
-            elif t == "object" and isinstance(value, dict):
-                matched = True
         assert matched, f"Value {value!r} does not match JSON Schema type(s) {types}"
 
     if isinstance(value, dict):
@@ -458,7 +456,7 @@ def _validate_against_schema_node(value: Any, node: dict[str, Any], defs: dict[s
 
 
 def test_json_schema_structure_and_report_conformance() -> None:
-    """get_audit_report_json_schema() is valid JSON and validates serialized AuditReport payloads."""
+    """get_audit_report_json_schema() is valid JSON and validates AuditReport payloads."""
     schema = get_audit_report_json_schema()
     # Schema itself must serialize cleanly as strict RFC-8259 JSON
     dumped = json.dumps(schema, allow_nan=False)
@@ -496,7 +494,8 @@ def test_core_import_hygiene_subprocess() -> None:
         f"sys.path.insert(0, {src_dir!r}); "
         "import eeg_leakguard; "
         "forbidden = ['sklearn', 'mne', 'torch', 'pydantic']; "
-        "loaded = [m for m in forbidden if any(k == m or k.startswith(m + '.') for k in sys.modules)]; "
+        "loaded = [m for m in forbidden "
+        "if any(k == m or k.startswith(m + '.') for k in sys.modules)]; "
         "print(json.dumps({'version': eeg_leakguard.__version__, 'loaded': loaded}))"
     )
     proc = subprocess.run(

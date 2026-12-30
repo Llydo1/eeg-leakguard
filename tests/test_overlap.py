@@ -124,7 +124,7 @@ def test_planted_interval_overlap_and_guard_band_no_double_counting() -> None:
     # Unsorted intervals in one group:
     # idx 0: train [0, 10]
     # idx 1: test  [2, 5]   -> nested overlap with idx 0: d = -3.0, ov = 3.0, iou = 3/10 = 0.3
-    # idx 2: test  [12, 16] -> non-overlapping with idx 0: d = +2.0 < guard_band=3.0 (guard violation)
+    # idx 2: test  [12, 16] -> non-overlapping with idx 0: d = +2.0 < guard_band=3.0 (violation)
     # idx 3: test  [20, 24] -> clean: d = +10.0 >= 3.0
     starts = [20.0, 2.0, 0.0, 12.0]
     ends = [24.0, 5.0, 10.0, 16.0]
@@ -243,7 +243,7 @@ def test_hash_quantization_decimals_and_3d_eeg_epochs() -> None:
 
 
 def test_cosine_vs_pearson_scaled_shifted_and_microvolt_eeg() -> None:
-    """Cosine catches scaled signals; Pearson catches affine (scaled + DC shifted) & microvolt signals."""
+    """Cosine catches scaled signals; Pearson catches affine & microvolt signals."""
     t = np.linspace(0.0, 2.0 * np.pi, 64, endpoint=False)
     base = 1e-6 * np.sin(t)  # Realistic microvolt-scale EEG signal
     scaled = 3.5 * base  # Cosine == 1.0, Pearson == 1.0
@@ -271,7 +271,7 @@ def test_cosine_vs_pearson_scaled_shifted_and_microvolt_eeg() -> None:
 
 def test_zero_norm_and_constant_windows_warning_and_exact_hash() -> None:
     """Zero-norm/constant windows emit WARNING, avoid NaN, and remain checked by exact hash."""
-    # Cosine: identical all-zero windows across splits -> exact hash catches them + zero-norm WARNING
+    # Cosine: identical all-zero windows across splits -> exact hash catches + zero-norm WARNING
     w_zero = np.array(
         [
             [0.0, 0.0, 0.0, 0.0],  # train zero
@@ -294,7 +294,9 @@ def test_zero_norm_and_constant_windows_warning_and_exact_hash() -> None:
 
     # Pearson: constant float rows (0.3 has non-zero mean roundoff in float64!) & 1D feature column
     w_const = np.full((2, 50), 0.3, dtype=np.float64)
-    res_pear = audit_near_duplicates(w_const, ["train", "test"], metric="pearson", check_exact_hash=False)
+    res_pear = audit_near_duplicates(
+        w_const, ["train", "test"], metric="pearson", check_exact_hash=False
+    )
     assert res_pear.status == AuditStatus.WARN
     assert res_pear.near_duplicate_pairs == 0
     assert res_pear.max_cross_split_similarity is None
@@ -333,7 +335,7 @@ def test_block_size_invariance() -> None:
         assert res.max_cross_split_similarity == pytest.approx(ref.max_cross_split_similarity)
 
     # Exact & near duplicate example truncation preserves exact total counts
-    # 3 train, 3 val, 3 test identical windows => C(9,2) - 3*C(3,2) = 36 - 9 = 27 cross-split exact pairs
+    # 3 train, 3 val, 3 test identical windows => C(9,2) - 3*C(3,2) = 27 cross-split exact pairs
     w_exact_many = np.ones((9, 4), dtype=np.float64)
     sp_many = ["train"] * 3 + ["val"] * 3 + ["test"] * 3
     res_ex_cap = audit_near_duplicates(w_exact_many, sp_many, max_examples=2)
@@ -342,7 +344,9 @@ def test_block_size_invariance() -> None:
     assert res_ex_cap.summary["exact_duplicate_examples_truncated"] is True
 
     # Near duplicate truncation with check_exact_hash=False
-    res_nd_cap = audit_near_duplicates(w_exact_many, sp_many, check_exact_hash=False, max_examples=2)
+    res_nd_cap = audit_near_duplicates(
+        w_exact_many, sp_many, check_exact_hash=False, max_examples=2
+    )
     assert res_nd_cap.near_duplicate_pairs == 27
     assert len(res_nd_cap.near_duplicate_examples) == 2
     assert res_nd_cap.summary["near_duplicate_examples_truncated"] is True
@@ -385,7 +389,7 @@ def test_audit_overlap_unified_modes() -> None:
 
 
 def test_audit_guard_band_curve_accuracy_drop_and_edge_cases() -> None:
-    """Increasing guard_band drops contaminated near-boundary test windows and reveals true accuracy."""
+    """Increasing guard_band drops contaminated boundary test windows, revealing true accuracy."""
     # Train window: [0, 4]
     # Test windows:
     #   idx 1: [3, 7]   (d = -1.0 overlap, predicted CORRECT due to leakage)
@@ -516,7 +520,7 @@ def test_overlap_input_validation_errors() -> None:
 def test_window_overlap_and_curve_match_brute_force_oracle(
     n: int, guard_band: float, seed: int
 ) -> None:
-    """Sweep-line interval overlap & guard-band curve match O(N^2) brute-force oracle identically."""
+    """Sweep-line overlap & guard-band curve match O(N^2) brute-force oracle identically."""
     rng = np.random.default_rng(seed)
     starts = rng.uniform(-15.0, 15.0, size=n)
     durations = rng.uniform(0.1, 8.0, size=n)
@@ -553,7 +557,11 @@ def test_window_overlap_and_curve_match_brute_force_oracle(
     assert mid["n_violating_pairs"] == oracle["overlaps"] + oracle["guard_violations"]
     assert mid["n_affected_eval_windows"] == len(oracle["contaminated_eval"])
     # Monotonicity across non-decreasing guard bands
-    assert curve[0]["n_violating_pairs"] <= curve[1]["n_violating_pairs"] <= curve[2]["n_violating_pairs"]
+    assert (
+        curve[0]["n_violating_pairs"]
+        <= curve[1]["n_violating_pairs"]
+        <= curve[2]["n_violating_pairs"]
+    )
     assert (
         curve[0]["n_affected_eval_windows"]
         <= curve[1]["n_affected_eval_windows"]
@@ -562,7 +570,7 @@ def test_window_overlap_and_curve_match_brute_force_oracle(
 
 
 def test_combined_splits_and_overlap_audit_report_strict_json_roundtrip() -> None:
-    """AuditReport(splits=..., overlap=...).to_json(strict_finite=True) round-trips and matches schema."""
+    """Combined splits/overlap AuditReport.to_json(strict_finite=True) round-trips with schema."""
     splits_arr = ["train", "train", "test", "test"]
     split_res = audit_splits(
         splits_arr,

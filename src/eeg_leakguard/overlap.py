@@ -63,7 +63,9 @@ def _validate_threshold(value: Any) -> float:
     try:
         fval = float(value)
     except (TypeError, ValueError) as exc:
-        raise ValueError(f"threshold must be a finite float in [-1.0, 1.0], got {value!r}.") from exc
+        raise ValueError(
+            f"threshold must be a finite float in [-1.0, 1.0], got {value!r}."
+        ) from exc
     if not math.isfinite(fval) or fval < -1.0 or fval > 1.0:
         raise ValueError(f"threshold must be in [-1.0, 1.0], got {value!r}.")
     return fval
@@ -862,7 +864,7 @@ def audit_near_duplicates(
                             if len(near_duplicate_examples) < max_ex:
                                 rows, cols = np.nonzero(match_mask)
                                 remaining = max_ex - len(near_duplicate_examples)
-                                for r, c in zip(rows[:remaining], cols[:remaining]):
+                                for r, c in zip(rows[:remaining], cols[:remaining], strict=True):
                                     global_a = int(idx_a_blk[int(r)])
                                     global_b = int(idx_b_blk[int(c)])
                                     near_duplicate_examples.append(
@@ -1131,7 +1133,7 @@ def audit_guard_band_curve(
             y_pred, name="y_pred", expected_len=n_windows
         )
         correct_flags: list[bool] | None = [
-            bool(yt == yp) for yt, yp in zip(y_true_list, y_pred_list)
+            bool(yt == yp) for yt, yp in zip(y_true_list, y_pred_list, strict=True)
         ]
     else:
         correct_flags = None
