@@ -1,0 +1,56 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Distribution / packaging
+build/
+dist/
+*.egg-info/
+.eggs/
+wheels/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Test / coverage / lint caches
+.pytest_cache/
+.coverage
+coverage.xml
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
+
+# Raw biosignal data & large experiment caches (never commit raw EEG)
+data/
+raw/
+*.edf
+*.bdf
+*.set
+*.fdt
+*.fif
+*.vhdr
+*.vmrk
+*.eeg
+*.cnt
+*.mat
+*.h5
+*.hdf5
+*.npz
+*.npy
+*.parquet
+*.pt
+*.pth
+*.onnx
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
+.torch_cache/
