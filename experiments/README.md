@@ -3,10 +3,10 @@
 This directory holds two separate artifacts:
 
 1. **Real OpenNeuro `CC0` EEG Validation (`real_openneuro_audit_summary.json`, `plot_real_openneuro_overview.py`):**
-   Derived summary (`38 KB`) from `N = 116` public participants across three OpenNeuro `CC0` datasets reproduced in [`openneuro-eeg-benchmark`](https://github.com/Llydo1/openneuro-eeg-benchmark):
+   Derived summary (`39 KB`) from `N = 116` public participants across three OpenNeuro `CC0` datasets reproduced in [`openneuro-eeg-benchmark`](https://github.com/Llydo1/openneuro-eeg-benchmark):
    - **`ds004504` v1.0.9** ([OpenNeuro snapshot](https://openneuro.org/datasets/ds004504/versions/1.0.9); latest resolving DataCite DOI `10.18112/openneuro.ds004504.v1.0.8`): `88` patients (`33,006` epochs `3class`, `25,439` epochs `ad_vs_cn`).
    - **`ds003969` v1.0.0** (`doi:10.18112/openneuro.ds003969.v1.0.0`): `16` participants (`8,906` epochs).
-   - **`ds006110` v1.2.2** (`doi:10.18112/openneuro.ds006110.v1.2.2`): `12` participants (`12,472` epochs, real-EEG OOD regimes).
+   - **`ds006110` v1.2.2** (`doi:10.18112/openneuro.ds006110.v1.2.2`): `12` participants (`12,439` epochs, real-EEG OOD regimes).
 
    Regenerate the 3-panel overview figure (`docs/assets/audit_overview.png`, 300 DPI) offline from the committed summary JSON:
 
