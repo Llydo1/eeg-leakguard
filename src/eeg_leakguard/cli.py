@@ -2,7 +2,7 @@
 
 Provides deterministic subcommands (``audit-splits``, ``audit-overlap``,
 ``audit-calibration``, ``audit-ood``, and ``audit-all``) emitting versioned
-RFC-8259 ``audit_report.json`` files and CI-friendly :class:`ExitCode` values.
+strict JSON ``audit_report.json`` files and CI-friendly :class:`ExitCode` values.
 """
 
 from __future__ import annotations
@@ -91,6 +91,7 @@ _VALID_CALIBRATION_CFG_KEYS = frozenset(
     {
         "input",
         "val_input",
+        "val_subjects",
         "n_bins",
         "binning",
         "binning_strategy",
@@ -112,6 +113,7 @@ _VALID_OOD_CFG_KEYS = frozenset(
         "shrinkage",
         "ridge_eps",
         "class_conditional",
+        "standardize",
         "k",
         "knn_metric",
         "knn_normalize",
@@ -144,7 +146,7 @@ def _add_common_output_args(parser: argparse.ArgumentParser) -> None:
         "--out",
         type=str,
         default=None,
-        help="Path to write audit_report.json (UTF-8). Always writes strict RFC-8259 JSON.",
+        help="Path to write audit_report.json (UTF-8). Always writes strict JSON (no NaN/Inf).",
     )
     parser.add_argument(
         "--format",
@@ -310,6 +312,15 @@ def build_parser() -> argparse.ArgumentParser:
             "for val-only temperature scaling."
         ),
     )
+    p_cal.add_argument(
+        "--val-subjects",
+        default=None,
+        help=(
+            "Optional path to CSV/TSV/JSON/NPZ file containing validation subject IDs "
+            "('subjects', 'subject', or 'val_subjects') for val/test leakage checking; "
+            "overrides subjects bundled inside --val-input."
+        ),
+    )
     p_cal.add_argument("--n-bins", type=int, default=15, help="Number of ECE confidence bins.")
     p_cal.add_argument(
         "--binning",
@@ -361,6 +372,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_ood.add_argument(
         "--ridge-eps", type=float, default=1e-4, help="Ridge epsilon / jitter floor."
+    )
+    p_ood.add_argument(
+        "--standardize",
+        action="store_true",
+        help="Apply train-only per-feature z-score standardization for Mahalanobis.",
     )
     p_ood.add_argument("--k", type=int, default=10, help="Neighbor rank for kNN scorer.")
     p_ood.add_argument(
@@ -421,8 +437,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _reject_non_finite_json(token: str) -> Any:
-    """Reject non-RFC-8259 ``NaN``/``Infinity`` tokens in JSON inputs."""
-    raise ValueError(f"Non-RFC-8259 JSON token encountered in input: {token!r}.")
+    """Reject non-standard ``NaN``/``Infinity`` tokens in JSON inputs."""
+    raise ValueError(f"Non-standard JSON token encountered in input: {token!r}.")
 
 
 def _require_file(path: str | Path) -> Path:
@@ -1423,6 +1439,7 @@ def _run_calibration(
     val_y_true: np.ndarray | None = None
     val_subjects: np.ndarray | None = None
     val_name: str | None = None
+    val_subjects_name: str | None = None
     raw_val = cfg.get("val_input")
     if raw_val:
         val_path = _require_file(raw_val)
@@ -1432,6 +1449,33 @@ def _run_calibration(
         val_logits = val_bundle["logits"]
         val_y_true = val_bundle["y_true"]
         val_subjects = val_bundle.get("subjects")
+
+    raw_val_subj = cfg.get("val_subjects")
+    if raw_val_subj is not None:
+        if not raw_val:
+            raise ValueError("--val-subjects requires --val-input.")
+        val_subj_path = _require_file(raw_val_subj)
+        val_subjects_name = val_subj_path.name
+        fingerprints.append(fingerprint_file(val_subj_path, name="calibration_val_subjects"))
+        _, val_subj_table = _load_tabular(val_subj_path)
+        raw_subj_col = _resolve_column(
+            val_subj_table,
+            "val_subjects",
+            default_name="subjects",
+            plural_alias="subject",
+            required=False,
+            source_name=val_subj_path.name,
+        )
+        if raw_subj_col is None:
+            raw_subj_col = _resolve_column(
+                val_subj_table,
+                "subjects",
+                default_name="subjects",
+                plural_alias="subject",
+                required=True,
+                source_name=val_subj_path.name,
+            )
+        val_subjects = _as_1d_string_array(raw_subj_col, field_name="val_subjects")
 
     n_bins = _as_int_option(cfg.get("n_bins", 15), field_name="n_bins")
     binning = str(cfg.get("binning_strategy", cfg.get("binning", "uniform")))
@@ -1470,6 +1514,7 @@ def _run_calibration(
     echo = {
         "input": input_path.name,
         "val_input": val_name,
+        "val_subjects": val_subjects_name,
         "n_bins": n_bins,
         "binning_strategy": binning,
         "min_samples_per_subject": min_samples_per_subject,
@@ -1523,6 +1568,17 @@ def _run_ood(
                 f"and y_train ({y_train.shape[0]})."
             )
 
+    id_train_groups: np.ndarray | None = None
+    if "id_train_groups" in npz:
+        id_train_groups = _as_1d_string_array(
+            npz["id_train_groups"], field_name="id_train_groups"
+        )
+        if X_train is not None and id_train_groups.shape[0] != X_train.shape[0]:
+            raise ValueError(
+                f"Length mismatch between X_train ({X_train.shape[0]}) "
+                f"and id_train_groups ({id_train_groups.shape[0]})."
+            )
+
     msp_input_type = str(cfg.get("msp_input_type", "logits"))
     msp_temperature = _as_float_option(
         cfg.get("msp_temperature", 1.0), field_name="msp_temperature"
@@ -1534,6 +1590,11 @@ def _run_ood(
         _require_bool(cfg["class_conditional"], "class_conditional")
         if "class_conditional" in cfg
         else True
+    )
+    standardize = (
+        _require_bool(cfg["standardize"], "standardize")
+        if "standardize" in cfg
+        else False
     )
     k = _as_int_option(cfg.get("k", 10), field_name="k")
     knn_metric = str(cfg.get("knn_metric", "l2"))
@@ -1555,12 +1616,14 @@ def _run_ood(
         X_ood_test=X_ood_test,
         X_train=X_train,
         y_train=y_train,
+        id_train_groups=id_train_groups,
         msp_input_type=msp_input_type,  # type: ignore[arg-type]
         msp_temperature=msp_temperature,
         covariance_method=cov_method,  # type: ignore[arg-type]
         shrinkage=shrinkage,
         ridge_eps=ridge_eps,
         class_conditional=class_conditional,
+        standardize=standardize,
         k=k,
         knn_metric=knn_metric,  # type: ignore[arg-type]
         knn_normalize=knn_normalize,
@@ -1573,6 +1636,7 @@ def _run_ood(
         "method": method,
         "covariance_method": cov_method,
         "ridge_eps": ridge_eps,
+        "standardize": standardize,
         "k": k,
         "knn_metric": knn_metric,
         "min_auroc": min_auroc,
@@ -1619,7 +1683,7 @@ def _load_audit_all_config(
     path_fields: dict[str, tuple[str, ...]] = {
         "splits": ("input",),
         "overlap": ("metadata", "windows"),
-        "calibration": ("input", "val_input"),
+        "calibration": ("input", "val_input", "val_subjects"),
         "ood": ("input",),
     }
     for section, fields in path_fields.items():
@@ -1869,6 +1933,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 {
                     "input": args.input,
                     "val_input": args.val_input,
+                    "val_subjects": args.val_subjects,
                     "n_bins": args.n_bins,
                     "binning_strategy": args.binning,
                     "min_samples_per_subject": args.min_samples_per_subject,
@@ -1887,6 +1952,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "method": args.method,
                     "covariance_method": args.cov_method,
                     "ridge_eps": args.ridge_eps,
+                    "standardize": args.standardize,
                     "k": args.k,
                     "knn_metric": args.knn_metric,
                     "no_knn_normalize": args.no_knn_normalize,

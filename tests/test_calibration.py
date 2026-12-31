@@ -286,9 +286,19 @@ def test_single_class_subjects_and_excluded_subjects() -> None:
     )
     codes = {f.code: f.severity for f in audit.findings}
     assert codes["CALIBRATION_SUBJECTS_EXCLUDED"] == Severity.WARNING
-    assert codes["CALIBRATION_SINGLE_CLASS_SUBJECT"] == Severity.INFO
+    # 1 of 2 evaluated subjects (50%) is single-class -> escalated WARNING, divergence suppressed
+    assert codes["CALIBRATION_SINGLE_CLASS_SUBJECT"] == Severity.WARNING
+    assert "CALIBRATION_POOLED_MACRO_DIVERGENCE" not in codes
     assert audit.n_subjects == 3
     assert audit.summary["n_subjects_evaluated"] == 2
+
+    # When < 50% of evaluated subjects are single-class (1 of 3), finding stays INFO
+    probs_3 = np.concatenate([probs[:20], np.array([0.8] * 10)])
+    y_3 = np.concatenate([y[:20], np.array([1] * 8 + [0] * 2)])
+    subj_3 = ["sub-A"] * 10 + ["sub-B"] * 10 + ["sub-C"] * 10
+    audit_third = audit_calibration(y_3, probs=probs_3, subjects=subj_3, n_bins=5)
+    codes_third = {f.code: f.severity for f in audit_third.findings}
+    assert codes_third["CALIBRATION_SINGLE_CLASS_SUBJECT"] == Severity.INFO
 
     # Edge case: ALL subjects excluded -> None macro metrics, no crash or NaN
     audit_all_excl = audit_calibration(

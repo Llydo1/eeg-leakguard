@@ -21,10 +21,29 @@ from scipy.linalg import LinAlgError, cho_factor, cho_solve
 from scipy.spatial.distance import cdist
 from scipy.stats import rankdata
 
-from eeg_leakguard.schema import AuditStatus, Finding, OODAuditResult, Severity
+from eeg_leakguard._validation import (
+    resolve_module_status as _resolve_module_status,
+)
+from eeg_leakguard._validation import (
+    softmax as _softmax,
+)
+from eeg_leakguard._validation import (
+    validate_1d_categorical as _validate_1d_categorical,
+)
+from eeg_leakguard._validation import (
+    validate_and_promote_logits as _validate_and_promote_logits,
+)
+from eeg_leakguard._validation import (
+    validate_and_promote_probs as _validate_and_promote_probs,
+)
+from eeg_leakguard._validation import (
+    validate_finite_float as _validate_finite_float,
+)
+from eeg_leakguard._validation import (
+    validate_int_labels as _validate_int_labels,
+)
+from eeg_leakguard.schema import Finding, OODAuditResult, Severity
 
-_PROB_BOUND_TOL: float = 1e-6
-_PROB_SUM_TOL: float = 1e-3
 _ZERO_VAR_TRACE_EPS: float = 1e-12
 _LW_DELTA_EPS: float = 1e-15
 _KNN_TARGET_CHUNK_ELEMENTS: int = 2_000_000
@@ -93,11 +112,11 @@ def _count_exact_1nn_matches(
     if X_tr.shape[1] != X_id.shape[1]:
         return None
 
-    # Use scale-aware tolerance so exact zero-distance duplicates are always caught
-    # across Volt-scale (1e-6) and extreme-scale (1e100) embeddings without false
-    # matches on tiny distinct Volt-scale vectors.
-    max_abs = float(np.max(np.abs(X_tr)))
-    eff_tol = tol * max_abs if 0.0 < max_abs < 1.0 else (tol * max_abs if max_abs > 1.0 else tol)
+    # Scale tolerance by feature variation (peak-to-peak range) rather than max|X|
+    # so large DC offsets (e.g. 1e16 + signal) do not inflate exact-match tolerance.
+    raw_ptp = float(np.max(np.ptp(X_tr, axis=0)))
+    ptp_scale = raw_ptp if (math.isfinite(raw_ptp) and raw_ptp > 0.0) else 1.0
+    eff_tol = tol * ptp_scale
     if not math.isfinite(eff_tol):
         eff_tol = 0.0
 
@@ -159,29 +178,6 @@ def _count_exact_1nn_matches(
     return n_matches, float(n_matches) / float(n_id)
 
 
-def _validate_finite_float(
-    value: Any,
-    *,
-    name: str,
-    minimum: float | None = None,
-    maximum: float | None = None,
-    strictly_positive: bool = False,
-) -> float:
-    """Validate that ``value`` is a finite non-boolean float within bounds."""
-    if isinstance(value, bool) or not isinstance(value, (int, float, np.integer, np.floating)):
-        raise ValueError(f"{name} must be a finite float, got {type(value).__name__}.")
-    fval = float(value)
-    if not math.isfinite(fval):
-        raise ValueError(f"{name} must be finite, got {value!r}.")
-    if strictly_positive and fval <= 0.0:
-        raise ValueError(f"{name} must be strictly positive, got {fval}.")
-    if minimum is not None and fval < minimum:
-        raise ValueError(f"{name} must be >= {minimum}, got {fval}.")
-    if maximum is not None and fval > maximum:
-        raise ValueError(f"{name} must be <= {maximum}, got {fval}.")
-    return fval
-
-
 def _validate_1d_scores(scores: ArrayLike, *, name: str) -> np.ndarray:
     """Validate a 1D non-empty finite numeric score vector."""
     arr = np.asarray(scores)
@@ -216,24 +212,9 @@ def _validate_features_2d(X: ArrayLike, *, name: str) -> np.ndarray:
 
 def _validate_train_labels(y_train: ArrayLike, *, n_samples: int) -> np.ndarray:
     """Validate optional 1D integer training labels of length ``n_samples``."""
-    arr = np.asarray(y_train)
-    if arr.ndim != 1:
-        raise ValueError(f"y_train must be a 1D array, got shape {arr.shape}.")
-    if arr.size != n_samples:
-        raise ValueError(
-            f"y_train length ({arr.size}) does not match X_train rows ({n_samples})."
-        )
-    if arr.dtype.kind == "b":
-        raise ValueError("y_train must contain integer class labels, not booleans.")
-    if arr.dtype.kind in ("i", "u"):
-        return arr.astype(np.int64, copy=False)
-    if arr.dtype.kind == "f":
-        if not np.all(np.isfinite(arr)):
-            raise ValueError("y_train contains NaN or Inf values.")
-        if not np.all(np.floor(arr) == arr):
-            raise ValueError("y_train must contain integer class labels, got non-integer floats.")
-        return arr.astype(np.int64)
-    raise ValueError(f"y_train must contain integer class labels, got dtype {arr.dtype}.")
+    return _validate_int_labels(
+        y_train, name="y_train", expected_len=n_samples, allow_negative=True
+    )
 
 
 def _validate_msp_input(
@@ -243,72 +224,9 @@ def _validate_msp_input(
     name: str = "X",
 ) -> np.ndarray:
     """Validate MSP logits or probabilities and promote 1D binary inputs to ``(N, 2)``."""
-    arr = np.asarray(X)
-    if arr.dtype.kind not in ("i", "u", "f"):
-        raise ValueError(f"{name} must be a numeric array, got dtype {arr.dtype}.")
-    arr_f = arr.astype(np.float64, copy=False)
-    if arr_f.size == 0:
-        raise ValueError(f"{name} must be non-empty.")
-    if not np.all(np.isfinite(arr_f)):
-        raise ValueError(f"{name} contains NaN or Inf values.")
-
     if input_type == "logits":
-        if arr_f.ndim == 1:
-            return np.column_stack((np.zeros_like(arr_f), arr_f))
-        if arr_f.ndim == 2:
-            if arr_f.shape[1] < 2:
-                raise ValueError(
-                    f"2D {name} logits must have at least 2 classes, got shape {arr_f.shape}. "
-                    "Pass a 1D array of shape (N,) for binary logits."
-                )
-            return arr_f
-        raise ValueError(f"{name} must be 1D or 2D for MSP, got shape {arr_f.shape}.")
-
-    # input_type == "probs"
-    if arr_f.ndim == 1:
-        if np.any(arr_f < -_PROB_BOUND_TOL) or np.any(arr_f > 1.0 + _PROB_BOUND_TOL):
-            raise ValueError(
-                f"1D {name} probabilities must lie in [0, 1] (within tolerance {_PROB_BOUND_TOL})."
-            )
-        p_pos = np.clip(arr_f, 0.0, 1.0)
-        return np.column_stack((1.0 - p_pos, p_pos))
-
-    if arr_f.ndim == 2:
-        if arr_f.shape[1] < 2:
-            raise ValueError(
-                f"2D {name} probabilities must have at least 2 classes, got shape {arr_f.shape}. "
-                "Pass a 1D array of shape (N,) for binary probabilities."
-            )
-        if np.any(arr_f < -_PROB_BOUND_TOL) or np.any(arr_f > 1.0 + _PROB_BOUND_TOL):
-            raise ValueError(
-                f"{name} probabilities must lie in [0, 1] (within tolerance {_PROB_BOUND_TOL})."
-            )
-        row_sums = np.sum(arr_f, axis=1)
-        if np.any(np.abs(row_sums - 1.0) > _PROB_SUM_TOL):
-            max_dev = float(np.max(np.abs(row_sums - 1.0)))
-            raise ValueError(
-                f"{name} probability rows must sum to 1.0 within {_PROB_SUM_TOL}; "
-                f"observed max deviation {max_dev:.6g}."
-            )
-        out = np.clip(arr_f, 0.0, 1.0)
-        clipped_sums = np.sum(out, axis=1)
-        needs_renorm = clipped_sums != 1.0
-        if np.any(needs_renorm):
-            out = out.copy()
-            out[needs_renorm] /= clipped_sums[needs_renorm, None]
-            out = np.clip(out, 0.0, 1.0)
-        return out
-
-    raise ValueError(f"{name} must be 1D or 2D for MSP, got shape {arr_f.shape}.")
-
-
-def _softmax(logits: np.ndarray, *, temperature: float = 1.0) -> np.ndarray:
-    """Numerically stable row-wise softmax ``softmax(logits / temperature)``."""
-    row_max = np.max(logits, axis=1, keepdims=True)
-    shifted = (logits - row_max) / temperature
-    exp_shifted = np.exp(shifted)
-    probs = exp_shifted / np.sum(exp_shifted, axis=1, keepdims=True)
-    return np.clip(probs, 0.0, 1.0)
+        return _validate_and_promote_logits(X, name=name)
+    return _validate_and_promote_probs(X, name=name)
 
 
 def _score_summary_stats(scores: np.ndarray) -> dict[str, float]:
@@ -321,6 +239,13 @@ def _score_summary_stats(scores: np.ndarray) -> dict[str, float]:
         "median": float(np.median(scores)),
         "q95": float(np.quantile(scores, 0.95)),
     }
+
+
+def _safe_col_mean(X: np.ndarray) -> np.ndarray:
+    """Compute column means without float64 overflow near ``1e308``."""
+    col_max = np.max(np.abs(X), axis=0)
+    safe_max = np.where(col_max > 0.0, col_max, 1.0)
+    return np.mean(X / safe_max[None, :], axis=0) * safe_max
 
 
 def _maybe_normalize_rows(X: np.ndarray, *, do_normalize: bool) -> tuple[np.ndarray, int]:
@@ -404,12 +329,14 @@ def compute_ood_metrics(
     k_95 = min(max(int(math.ceil(tpr * n_id)), 1), n_id)
     tau_95 = float(sorted_id[k_95 - 1])
     fpr_at_95_tpr = float(np.mean(s_ood <= tau_95))
+    effective_tpr = float(k_95) / float(n_id)
 
     return {
         "auroc": auroc,
         "auprc": auprc,
         "fpr_at_95_tpr": fpr_at_95_tpr,
         "threshold_at_95_tpr": tau_95,
+        "effective_tpr_at_threshold": effective_tpr,
         "id_score_stats": _score_summary_stats(s_id),
         "ood_score_stats": _score_summary_stats(s_ood),
     }
@@ -601,7 +528,7 @@ class MahalanobisScorer:
         feature_mean: np.ndarray | None = None
         feature_std: np.ndarray | None = None
         if self.standardize:
-            feature_mean = np.mean(X_raw, axis=0)
+            feature_mean = _safe_col_mean(X_raw)
             feature_std = np.where(nonzero_std_mask, raw_std, 1.0)
             X = (X_raw - feature_mean[None, :]) / feature_std[None, :]
         else:
@@ -637,12 +564,12 @@ class MahalanobisScorer:
             residuals = np.empty_like(X, dtype=np.float64)
             for idx, cls_val in enumerate(classes):
                 mask = y == cls_val
-                mu_c = np.mean(X[mask], axis=0)
+                mu_c = _safe_col_mean(X[mask])
                 means[idx] = mu_c
                 residuals[mask] = X[mask] - mu_c
         else:
             classes = None
-            mu = np.mean(X, axis=0)
+            mu = _safe_col_mean(X)
             means = mu[None, :]
             residuals = X - mu
 
@@ -722,36 +649,57 @@ class MahalanobisScorer:
                 solve_jitter = self.ridge_eps
         else:
             shrinkage_alpha = None
-            # MLE tied sample covariance S = (1 / n) R^T R
-            S = (residuals.T @ residuals) / float(n_train)
-            S = 0.5 * (S + S.T)
-            mu_tr = float(np.trace(S)) / float(p)
-
-            # Scale-safe ridge solve only when mu_tr is tiny and unscaled S + ridge_eps*I would
-            # lose precision; otherwise keep exact S + ridge_eps * I (preserving analytical tests).
-            scale_sq = res_max_abs * res_max_abs if res_max_abs > 0.0 else 1.0
-            use_scaled_ridge = (
-                0.0 < mu_tr < 1e-8
-                and res_max_abs > 0.0
-                and math.isfinite(scale_sq)
-                and scale_sq > 0.0
-                and math.isfinite(self.ridge_eps / scale_sq)
-            )
-            if use_scaled_ridge:
+            # Scale residuals before R^T R when magnitudes are very small or very large
+            # to avoid underflow on Volt-scale EEG (~1e-6 V) and float64 overflow at ~1e155.
+            if res_max_abs == 0.0:
+                scale = 1.0
+                mu_tr = 0.0
+                solve_jitter = self.ridge_eps
+                sigma_scaled = np.eye(p, dtype=np.float64) * self.ridge_eps
+            elif res_max_abs > 1e8:
                 scale = res_max_abs
                 r_scaled = residuals / scale
                 s_scaled = (r_scaled.T @ r_scaled) / float(n_train)
                 s_scaled = 0.5 * (s_scaled + s_scaled.T)
-                solve_jitter = self.ridge_eps / scale_sq
+                mu_tr_scaled = float(np.trace(s_scaled)) / float(p)
+                scale_sq = scale * scale
+                if math.isfinite(scale_sq) and scale_sq > 0.0:
+                    mu_tr = mu_tr_scaled * scale_sq
+                    scaled_eps = self.ridge_eps / scale_sq
+                else:
+                    mu_tr = math.inf if mu_tr_scaled > 0.0 else 0.0
+                    scaled_eps = 0.0
+                solve_jitter = scaled_eps if scaled_eps > 0.0 else _ZERO_VAR_TRACE_EPS
                 sigma_scaled = s_scaled.copy()
-                sigma_scaled.flat[:: p + 1] += solve_jitter
+                if scaled_eps > 0.0:
+                    sigma_scaled.flat[:: p + 1] += scaled_eps
                 sigma_scaled = 0.5 * (sigma_scaled + sigma_scaled.T)
             else:
-                scale = 1.0
-                solve_jitter = self.ridge_eps
-                sigma_scaled = S.copy()
-                sigma_scaled.flat[:: p + 1] += self.ridge_eps
-                sigma_scaled = 0.5 * (sigma_scaled + sigma_scaled.T)
+                S = (residuals.T @ residuals) / float(n_train)
+                S = 0.5 * (S + S.T)
+                mu_tr = float(np.trace(S)) / float(p)
+                scale_sq = res_max_abs * res_max_abs
+                use_scaled_ridge = (
+                    0.0 < mu_tr < 1e-8
+                    and math.isfinite(scale_sq)
+                    and scale_sq > 0.0
+                    and math.isfinite(self.ridge_eps / scale_sq)
+                )
+                if use_scaled_ridge:
+                    scale = res_max_abs
+                    r_scaled = residuals / scale
+                    s_scaled = (r_scaled.T @ r_scaled) / float(n_train)
+                    s_scaled = 0.5 * (s_scaled + s_scaled.T)
+                    solve_jitter = self.ridge_eps / scale_sq
+                    sigma_scaled = s_scaled.copy()
+                    sigma_scaled.flat[:: p + 1] += solve_jitter
+                    sigma_scaled = 0.5 * (sigma_scaled + sigma_scaled.T)
+                else:
+                    scale = 1.0
+                    solve_jitter = self.ridge_eps
+                    sigma_scaled = S.copy()
+                    sigma_scaled.flat[:: p + 1] += self.ridge_eps
+                    sigma_scaled = 0.5 * (sigma_scaled + sigma_scaled.T)
 
             if mu_tr <= _ZERO_VAR_TRACE_EPS:
                 warnings_list.append(
@@ -769,7 +717,7 @@ class MahalanobisScorer:
                         },
                     }
                 )
-            if mu_tr > 0.0 and self.ridge_eps > 10.0 * mu_tr:
+            if math.isfinite(mu_tr) and mu_tr > 0.0 and self.ridge_eps > 10.0 * mu_tr:
                 warnings_list.append(
                     {
                         "code": "OOD_RIDGE_SCALE_MISMATCH",
@@ -818,7 +766,8 @@ class MahalanobisScorer:
             except LinAlgError:
                 eigvals, eigvecs = np.linalg.eigh(sigma_scaled)
                 min_eig = float(np.min(eigvals))
-                eigvals_floored = np.maximum(eigvals, solve_jitter)
+                eig_floor = max(solve_jitter, 1e-30)
+                eigvals_floored = np.maximum(eigvals, eig_floor)
                 eigh_vecs = eigvecs
                 eigh_inv_vals = 1.0 / eigvals_floored
                 sigma_scaled = (eigvecs * eigvals_floored) @ eigvecs.T
@@ -829,10 +778,11 @@ class MahalanobisScorer:
                         "code": "OOD_MAHALANOBIS_EIGH_FALLBACK",
                         "message": (
                             "Cholesky factorization failed even after jitter; used symmetric "
-                            f"eigendecomposition with eigenvalue floor {solve_jitter:.3e}."
+                            f"eigendecomposition with eigenvalue floor {eig_floor:.3e}."
                         ),
                         "details": {
                             "min_eigenvalue_before_floor": min_eig,
+                            "eig_floor": eig_floor,
                             "ridge_eps": self.ridge_eps,
                             "scale": scale,
                         },
@@ -906,7 +856,10 @@ class MahalanobisScorer:
 
         min_sq_dists = np.full(X_arr.shape[0], np.inf, dtype=np.float64)
         for mu_c in self.means_:
-            diff_scaled = (X_arr - mu_c) / self._scale
+            if self._scale > 1e8:
+                diff_scaled = (X_arr / self._scale) - (mu_c / self._scale)
+            else:
+                diff_scaled = (X_arr - mu_c) / self._scale
             if self._cho_factor is not None:
                 solved = cho_solve(self._cho_factor, diff_scaled.T, check_finite=False)
                 sq_dists = np.maximum(0.0, np.sum(diff_scaled.T * solved, axis=0))
@@ -1175,6 +1128,7 @@ def audit_ood(
     X_ood_test: ArrayLike,
     X_train: ArrayLike | None = None,
     y_train: ArrayLike | None = None,
+    id_train_groups: ArrayLike | None = None,
     msp_input_type: Literal["logits", "probs"] = "logits",
     msp_temperature: float = 1.0,
     covariance_method: Literal["ledoit_wolf", "ridge"] = "ledoit_wolf",
@@ -1205,6 +1159,10 @@ def audit_ood(
         ``knn``; optional for ``msp``).
     y_train : ArrayLike | None, optional
         Optional ID training class labels (used by class-conditional Mahalanobis).
+    id_train_groups : ArrayLike | None, optional
+        Optional independent group/subject identifiers for ``X_train``. When
+        ``n_unique_groups < feature_dim < n_train``, emits
+        ``OOD_PSEUDOREPLICATION_LOW_EFFECTIVE_N`` (``WARNING``).
     msp_input_type : {"logits", "probs"}, default="logits"
         Input representation when ``method="msp"``.
     msp_temperature : float, default=1.0
@@ -1218,8 +1176,8 @@ def audit_ood(
     class_conditional : bool, default=True
         Use per-class means with shared covariance when ``y_train`` is provided.
     standardize : bool, default=False
-        Apply train-only per-feature standardization inside
-        :class:`MahalanobisScorer`.
+        Apply train-only per-feature z-score standardization inside
+        :class:`MahalanobisScorer` or prior to :class:`KNNScorer`.
     k : int, default=10
         Neighbor rank when ``method="knn"``.
     knn_metric : {"l2", "cosine"}, default="l2"
@@ -1319,10 +1277,37 @@ def audit_ood(
     else:
         if X_train is None:
             raise ValueError("X_train is required for method='knn'.")
+        if standardize:
+            X_tr_arr = _validate_features_2d(X_train, name="X_train")
+            X_id_arr = _validate_features_2d(X_id_test, name="X_id_test")
+            X_ood_arr = _validate_features_2d(X_ood_test, name="X_ood_test")
+            if X_id_arr.shape[1] != X_tr_arr.shape[1]:
+                raise ValueError(
+                    f"Expected X_id_test with {X_tr_arr.shape[1]} features (matching fit), "
+                    f"got {X_id_arr.shape[1]}."
+                )
+            if X_ood_arr.shape[1] != X_tr_arr.shape[1]:
+                raise ValueError(
+                    f"Expected X_ood_test with {X_tr_arr.shape[1]} features (matching fit), "
+                    f"got {X_ood_arr.shape[1]}."
+                )
+            tr_max = np.max(np.abs(X_tr_arr), axis=0)
+            safe_max = np.where(tr_max > 0.0, tr_max, 1.0)
+            tr_scaled = X_tr_arr / safe_max[None, :]
+            mu = np.mean(tr_scaled, axis=0) * safe_max
+            std = np.std(tr_scaled, axis=0, ddof=0) * safe_max
+            sd = np.where(std > _ZERO_VAR_TRACE_EPS, std, 1.0)
+            X_tr_knn: ArrayLike = (X_tr_arr - mu[None, :]) / sd[None, :]
+            X_id_knn: ArrayLike = (X_id_arr - mu[None, :]) / sd[None, :]
+            X_ood_knn: ArrayLike = (X_ood_arr - mu[None, :]) / sd[None, :]
+        else:
+            X_tr_knn = X_train
+            X_id_knn = X_id_test
+            X_ood_knn = X_ood_test
         knn_scorer = KNNScorer(k=k, metric=knn_metric, normalize=knn_normalize)
-        knn_scorer.fit(X_train, y_train)
-        id_scores, n_zero_id = knn_scorer._score_with_diagnostics(X_id_test)
-        ood_scores, n_zero_ood = knn_scorer._score_with_diagnostics(X_ood_test)
+        knn_scorer.fit(X_tr_knn, y_train)
+        id_scores, n_zero_id = knn_scorer._score_with_diagnostics(X_id_knn)
+        ood_scores, n_zero_ood = knn_scorer._score_with_diagnostics(X_ood_knn)
 
         if knn_scorer.k_clamped_:
             findings.append(
@@ -1368,16 +1353,70 @@ def audit_ood(
         method_summary = {
             "knn_metric": knn_metric,
             "knn_normalize": bool(knn_normalize or knn_metric == "cosine"),
+            "standardize": bool(standardize),
             "k_requested": knn_scorer.k,
             "k_effective": knn_scorer.k_effective_,
             "k_clamped": knn_scorer.k_clamped_,
         }
 
+    if id_train_groups is not None and X_train is None:
+        raise ValueError("'id_train_groups' requires 'X_train'.")
+
+    # Check pseudoreplication (many repeated epochs from few unique subjects vs p)
+    if id_train_groups is not None and X_train is not None:
+        groups_list = _validate_1d_categorical(
+            id_train_groups, name="id_train_groups", expected_len=n_train_out
+        )
+        n_unique_groups = len(set(groups_list))
+        method_summary["n_unique_train_groups"] = n_unique_groups
+        if feature_dim_out is not None and n_unique_groups < feature_dim_out < n_train_out:
+            findings.append(
+                Finding(
+                    code="OOD_PSEUDOREPLICATION_LOW_EFFECTIVE_N",
+                    module="ood",
+                    severity=Severity.WARNING,
+                    category="quality",
+                    message=(
+                        f"Training set has {n_train_out} samples (> p={feature_dim_out}) "
+                        f"from only {n_unique_groups} unique group(s) (< p={feature_dim_out}); "
+                        "within-group pseudoreplication can artificially shrink Ledoit-Wolf "
+                        "regularization despite low effective sample size."
+                    ),
+                    details={
+                        "n_train": n_train_out,
+                        "n_unique_groups": n_unique_groups,
+                        "feature_dim": feature_dim_out,
+                    },
+                )
+            )
+
     # Check exact 1-NN train-test duplication across BOTH mahalanobis and knn
     # (bounded to n_train * n_id_test <= 2_000_000 so large audits stay fast).
     if method in ("mahalanobis", "knn") and X_train is not None:
         exact_res = _count_exact_1nn_matches(X_train, X_id_test, tol=1e-12)
-        if exact_res is not None:
+        if exact_res is None:
+            pair_count = n_train_out * int(id_scores.size)
+            if pair_count > _MAX_EXACT_MATCH_ELEMENTS:
+                findings.append(
+                    Finding(
+                        code="OOD_EXACT_MATCH_SKIPPED",
+                        module="ood",
+                        severity=Severity.INFO,
+                        category="info",
+                        message=(
+                            f"Skipped 1-NN train-test exact-match check because "
+                            f"n_train * n_id_test ({pair_count}) exceeds limit "
+                            f"({_MAX_EXACT_MATCH_ELEMENTS})."
+                        ),
+                        details={
+                            "n_train": n_train_out,
+                            "n_id_test": int(id_scores.size),
+                            "pair_count": pair_count,
+                            "max_pair_count": _MAX_EXACT_MATCH_ELEMENTS,
+                        },
+                    )
+                )
+        else:
             n_exact_id_matches, exact_match_frac = exact_res
             if exact_match_frac >= 0.5:
                 findings.append(
@@ -1388,7 +1427,7 @@ def audit_ood(
                         category="quality",
                         message=(
                             f"{n_exact_id_matches}/{id_scores.size} ({exact_match_frac:.1%}) "
-                            "ID test embeddings have 1-NN distance <= 1e-12 (relative) to "
+                            "ID test embeddings have 1-NN distance <= 1e-12 (relative to ptp) to "
                             "X_train, indicating possible train-test duplication or leakage."
                         ),
                         details={
@@ -1405,6 +1444,30 @@ def audit_ood(
     auprc = float(metrics["auprc"])
     fpr95 = float(metrics["fpr_at_95_tpr"])
     tau95 = float(metrics["threshold_at_95_tpr"])
+    effective_tpr = float(metrics["effective_tpr_at_threshold"])
+
+    n_id_test = int(id_scores.size)
+    k_target = min(max(int(math.ceil(0.95 * n_id_test)), 1), n_id_test)
+    if k_target == n_id_test:
+        findings.append(
+            Finding(
+                code="OOD_SMALL_ID_TPR_DEGENERATE",
+                module="ood",
+                severity=Severity.INFO,
+                category="info",
+                message=(
+                    f"n_id_test={n_id_test} yields ceil(0.95 * {n_id_test}) = {k_target} "
+                    "== n_id_test; fpr_at_95_tpr effectively equals FPR@100%TPR at "
+                    "tau = max(id_scores)."
+                ),
+                details={
+                    "n_id_test": n_id_test,
+                    "requested_tpr": 0.95,
+                    "k_target": k_target,
+                    "effective_tpr_at_threshold": effective_tpr,
+                },
+            )
+        )
 
     auroc_passed = True
     if min_auroc_val is not None and auroc < min_auroc_val:
@@ -1440,15 +1503,11 @@ def audit_ood(
             )
         )
 
-    if any(f.severity == Severity.ERROR for f in findings):
-        status = AuditStatus.FAIL
-    elif any(f.severity == Severity.WARNING for f in findings):
-        status = AuditStatus.WARN
-    else:
-        status = AuditStatus.PASS
+    status = _resolve_module_status(findings)
 
     summary: dict[str, Any] = {
         **method_summary,
+        "effective_tpr_at_threshold": effective_tpr,
         "auroc_passed": auroc_passed,
         "fpr95_passed": fpr95_passed,
     }

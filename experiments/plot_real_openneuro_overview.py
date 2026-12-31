@@ -71,12 +71,17 @@ def _summarize_calibration(per_seed: list[dict[str, Any]]) -> dict[str, Any]:
             "test_subject_macro_ece_after",
             "test_nll_before",
             "test_nll_after",
+            "test_subject_macro_nll_before",
+            "test_subject_macro_nll_after",
+            "test_subject_macro_brier_before",
+            "test_subject_macro_brier_after",
         ):
-            vals = [x[key]["mean"] for x in pfts]
-            ts_summary[key] = {
-                "mean": round(float(np.mean(vals)), 6),
-                "std": round(float(np.std(vals, ddof=1)), 6) if len(vals) > 1 else 0.0,
-            }
+            vals = [x[key]["mean"] for x in pfts if key in x and x[key].get("mean") is not None]
+            if vals:
+                ts_summary[key] = {
+                    "mean": round(float(np.mean(vals)), 6),
+                    "std": round(float(np.std(vals, ddof=1)), 6) if len(vals) > 1 else 0.0,
+                }
 
     return {
         "n_seeds": len(per_seed),
@@ -148,6 +153,15 @@ def build_summary_from_results(results_dir: Path) -> dict[str, Any]:
                 s = mdata["summary"]
                 proto_out[model] = {
                     "balanced_accuracy": _compact_metric(s["balanced_accuracy"]),
+                    **(
+                        {
+                            "subject_majority_balanced_accuracy": _compact_metric(
+                                s["subject_majority_balanced_accuracy"]
+                            )
+                        }
+                        if "subject_majority_balanced_accuracy" in s
+                        else {}
+                    ),
                     "macro_f1": _compact_metric(s["macro_f1"]),
                     "roc_auc": _compact_metric(s["roc_auc"]),
                     "calibration_oof": _summarize_calibration(mdata["per_seed"]),
@@ -206,7 +220,7 @@ def build_summary_from_results(results_dir: Path) -> dict[str, Any]:
 
     return {
         "schema_version": "1.0.0",
-        "eeg_leakguard_version": "0.2.0",
+        "eeg_leakguard_version": "0.2.1",
         "benchmark_eeg_leakguard_provenance": d4504["eeg_leakguard_provenance"],
         "data_source": "REAL_OPENNEURO:ds004504+ds003969+ds006110",
         "benchmark_repo": "https://github.com/Llydo1/openneuro-eeg-benchmark",
@@ -294,6 +308,42 @@ def build_summary_from_results(results_dir: Path) -> dict[str, Any]:
                             ]
                         ),
                     },
+                    **(
+                        {
+                            "ceteris_paribus_matched_window": {
+                                "n_recordings_kept": int(
+                                    d3969["within_subject_temporal_ceteris_paribus"][
+                                        "n_recordings_kept"
+                                    ]
+                                ),
+                                "n_recordings_input": int(
+                                    d3969["within_subject_temporal_ceteris_paribus"][
+                                        "n_recordings_input"
+                                    ]
+                                ),
+                                "n_test_windows": int(
+                                    d3969["within_subject_temporal_ceteris_paribus"][
+                                        "n_test_windows"
+                                    ]
+                                ),
+                                "separate_segment_balanced_accuracy": _compact_metric(
+                                    d3969["within_subject_temporal_ceteris_paribus"][
+                                        "separate_segment_filter"
+                                    ]["summary"]["balanced_accuracy"]
+                                ),
+                                "full_recording_balanced_accuracy": _compact_metric(
+                                    d3969["within_subject_temporal_ceteris_paribus"][
+                                        "full_recording_filter"
+                                    ]["summary"]["balanced_accuracy"]
+                                ),
+                                "diff_sep_minus_full_ci": d3969[
+                                    "within_subject_temporal_ceteris_paribus"
+                                ]["difference_sep_minus_full_ci"],
+                            }
+                        }
+                        if "within_subject_temporal_ceteris_paribus" in d3969
+                        else {}
+                    ),
                 },
             },
             "ds006110": {
@@ -359,419 +409,644 @@ def build_summary_from_results(results_dir: Path) -> dict[str, Any]:
                     feat: _compact_ood_block(block)
                     for feat, block in cross["ds004504_id_vs_ds003969_ood"].items()
                 },
+                **(
+                    {
+                        "ds004504_id_vs_ds006110_ood": {
+                            feat: _compact_ood_block(block)
+                            for feat, block in cross["ds004504_id_vs_ds006110_ood"].items()
+                        }
+                    }
+                    if "ds004504_id_vs_ds006110_ood" in cross
+                    else {}
+                ),
             },
+            **(
+                {
+                    "subject_level_p_gt_n_ood": {
+                        "same_hardware_clinical_ood_ds004504": (
+                            {
+                                "n_id_subjects": int(
+                                    d6110["subject_level_p_gt_n_ood"][
+                                        "same_hardware_clinical_ood_ds004504"
+                                    ]["n_id_subjects"]
+                                ),
+                                "n_ood_subjects": int(
+                                    d6110["subject_level_p_gt_n_ood"][
+                                        "same_hardware_clinical_ood_ds004504"
+                                    ]["n_ood_subjects"]
+                                ),
+                                "feature_dim": int(
+                                    d6110["subject_level_p_gt_n_ood"][
+                                        "same_hardware_clinical_ood_ds004504"
+                                    ]["feature_dim"]
+                                ),
+                                "log_bandpower": _compact_ood_block(
+                                    d6110["subject_level_p_gt_n_ood"][
+                                        "same_hardware_clinical_ood_ds004504"
+                                    ]["log_bandpower"]
+                                ),
+                            }
+                        ),
+                        "same_hardware_cognitive_context_ood_ds006110": {
+                            tgt: {
+                                "n_id_subjects": int(tv["n_id_subjects"]),
+                                "n_ood_subjects": int(tv["n_ood_subjects"]),
+                                "feature_dim": int(tv["feature_dim"]),
+                                "log_bandpower": _compact_ood_block(tv["log_bandpower"]),
+                            }
+                            for tgt, tv in d6110["subject_level_p_gt_n_ood"][
+                                "same_hardware_cognitive_context_ood_ds006110"
+                            ].items()
+                            if isinstance(tv, dict) and "log_bandpower" in tv
+                        },
+                        "cross_dataset_hardware_shift_control": {
+                            ck: {
+                                "n_id_subjects": int(cv["n_id_subjects"]),
+                                "n_ood_subjects": int(cv["n_ood_subjects"]),
+                                "feature_dim": int(cv["feature_dim"]),
+                                "log_bandpower": _compact_ood_block(cv["log_bandpower"]),
+                            }
+                            for ck, cv in d6110["subject_level_p_gt_n_ood"][
+                                "cross_dataset_hardware_shift_control"
+                            ].items()
+                            if isinstance(cv, dict) and "log_bandpower" in cv
+                        },
+                    }
+                }
+                if isinstance(d6110.get("subject_level_p_gt_n_ood"), dict)
+                else {}
+            ),
         },
     }
 
 
-def _style_axis(ax: Any) -> None:
+def _style_axis(ax: Any, *, grid_axis: str = "x") -> None:
     ax.set_facecolor("#FFFFFF")
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
     ax.spines["left"].set_color("#94A3B8")
     ax.spines["bottom"].set_color("#94A3B8")
-    ax.grid(axis="y", color=OI_GRID, linewidth=0.8, zorder=0)
+    ax.grid(axis=grid_axis, color=OI_GRID, linewidth=0.8, zorder=0)
     ax.set_axisbelow(True)
-    ax.tick_params(axis="both", labelsize=7.8, colors=OI_SLATE)
+    ax.tick_params(axis="both", labelsize=7.6, colors=OI_SLATE)
 
 
 def _plot_panel_a(ax: Any, summary: dict[str, Any]) -> None:
-    """Split leakage & complete model-ranking inversion (ds004504 3class + ds003969)."""
-    _style_axis(ax)
+    """Split leakage & model-ranking inversion (dumbbell + +-1 SD, no truncated bars)."""
+    _style_axis(ax, grid_axis="x")
 
     t45 = summary["datasets"]["ds004504"]["tasks"]["3class"]["protocols"]
     t39 = summary["datasets"]["ds003969"]["protocols"]
 
     models = list(MODEL_ORDER)
-    y_pos = np.arange(len(models))
-    h = 0.19
+    y_pos = np.arange(len(models), dtype=float)
+    off = 0.16
 
-    r45 = [t45["random_epoch"][m]["balanced_accuracy"]["mean"] for m in models]
-    g45 = [t45["groupkfold_5"][m]["balanced_accuracy"]["mean"] for m in models]
-    r39 = [t39["random_epoch"][m]["balanced_accuracy"]["mean"] for m in models]
-    g39 = [t39["groupkfold_5"][m]["balanced_accuracy"]["mean"] for m in models]
+    r45_m = [t45["random_epoch"][m]["balanced_accuracy"]["mean"] for m in models]
+    r45_s = [t45["random_epoch"][m]["balanced_accuracy"]["std"] for m in models]
+    g45_m = [t45["groupkfold_5"][m]["balanced_accuracy"]["mean"] for m in models]
+    g45_s = [t45["groupkfold_5"][m]["balanced_accuracy"]["std"] for m in models]
 
-    # Horizontal dumbbell / grouped bars make rank inversion visually obvious
-    ax.barh(
-        y_pos + 1.5 * h,
-        r45,
-        height=h,
-        color=OI_VERMILION,
-        alpha=0.88,
-        label="ds004504 random (exit=2)",
-        zorder=3,
-    )
-    ax.barh(
-        y_pos + 0.5 * h,
-        g45,
-        height=h,
+    r39_m = [t39["random_epoch"][m]["balanced_accuracy"]["mean"] for m in models]
+    r39_s = [t39["random_epoch"][m]["balanced_accuracy"]["std"] for m in models]
+    g39_m = [t39["groupkfold_5"][m]["balanced_accuracy"]["mean"] for m in models]
+    g39_s = [t39["groupkfold_5"][m]["balanced_accuracy"]["std"] for m in models]
+
+    # Reference chance levels
+    ax.axvline(1.0 / 3.0, color=OI_BLUE, linestyle=":", linewidth=1.0, alpha=0.65, zorder=1)
+    ax.axvline(0.50, color=OI_GREEN, linestyle="--", linewidth=1.0, alpha=0.65, zorder=1)
+
+    for yi in y_pos:
+        # ds004504 connector (top row per model)
+        ax.plot(
+            [g45_m[int(yi)], r45_m[int(yi)]],
+            [yi - off, yi - off],
+            color="#94A3B8",
+            linewidth=1.7,
+            zorder=2,
+        )
+        # ds003969 connector (bottom row per model)
+        ax.plot(
+            [g39_m[int(yi)], r39_m[int(yi)]],
+            [yi + off, yi + off],
+            color="#CBD5E1",
+            linewidth=1.7,
+            zorder=2,
+        )
+
+    ax.errorbar(
+        g45_m,
+        y_pos - off,
+        xerr=g45_s,
+        fmt="o",
         color=OI_BLUE,
-        alpha=0.92,
-        label="ds004504 GroupKFold (exit=0)",
-        zorder=3,
+        markersize=6.2,
+        elinewidth=1.3,
+        capsize=2.3,
+        label="ds004504 GroupKFold-5",
+        zorder=4,
     )
-    ax.barh(
-        y_pos - 0.5 * h,
-        r39,
-        height=h,
-        color=OI_ORANGE,
-        alpha=0.82,
-        label="ds003969 random (exit=2)",
-        zorder=3,
+    ax.errorbar(
+        r45_m,
+        y_pos - off,
+        xerr=r45_s,
+        fmt="o",
+        color=OI_VERMILION,
+        markersize=6.2,
+        elinewidth=1.3,
+        capsize=2.3,
+        label="ds004504 random (leaked)",
+        zorder=4,
     )
-    ax.barh(
-        y_pos - 1.5 * h,
-        g39,
-        height=h,
+    ax.errorbar(
+        g39_m,
+        y_pos + off,
+        xerr=g39_s,
+        fmt="s",
         color=OI_GREEN,
-        alpha=0.90,
-        label="ds003969 GroupKFold (exit=0)",
-        zorder=3,
+        markersize=5.4,
+        elinewidth=1.3,
+        capsize=2.3,
+        label="ds003969 GroupKFold-5",
+        zorder=4,
+    )
+    ax.errorbar(
+        r39_m,
+        y_pos + off,
+        xerr=r39_s,
+        fmt="s",
+        color=OI_ORANGE,
+        markersize=5.4,
+        elinewidth=1.3,
+        capsize=2.3,
+        label="ds003969 random (leaked)",
+        zorder=4,
     )
 
-    for yi, v_r45, v_g45 in zip(y_pos, r45, g45, strict=True):
-        ax.text(
-            v_r45 + 0.009,
-            yi + 1.5 * h,
-            f"{v_r45:.2f}",
-            va="center",
-            fontsize=6.4,
-            color=OI_VERMILION,
-            fontweight="bold",
-        )
-        ax.text(
-            v_g45 + 0.009,
-            yi + 0.5 * h,
-            f"{v_g45:.2f}",
-            va="center",
-            fontsize=6.4,
-            color=OI_BLUE,
-            fontweight="bold",
-            bbox={
-                "boxstyle": "square,pad=0.08",
-                "facecolor": "#FFFFFF",
-                "edgecolor": "none",
-                "alpha": 0.9,
-            },
-        )
-
-    ax.axvline(1.0 / 3.0, color=OI_BLUE, linestyle=":", linewidth=1.0, alpha=0.75, zorder=2)
-    ax.axvline(0.50, color=OI_GREEN, linestyle="--", linewidth=1.0, alpha=0.75, zorder=2)
-    chance_bbox = {
-        "boxstyle": "round,pad=0.12",
+    label_bbox = {
+        "boxstyle": "square,pad=0.06",
         "facecolor": "#FFFFFF",
         "edgecolor": "none",
         "alpha": 0.85,
     }
+    for yi in range(len(models)):
+        ax.text(
+            g45_m[yi] - g45_s[yi] - 0.014,
+            yi - off,
+            f"{g45_m[yi]:.2f}",
+            ha="right",
+            va="center",
+            fontsize=6.1,
+            color=OI_BLUE,
+            fontweight="bold",
+            bbox=label_bbox,
+        )
+        ax.text(
+            r45_m[yi] + r45_s[yi] + 0.014,
+            yi - off,
+            f"{r45_m[yi]:.2f}",
+            ha="left",
+            va="center",
+            fontsize=6.1,
+            color=OI_VERMILION,
+            fontweight="bold",
+            bbox=label_bbox,
+        )
+        ax.text(
+            g39_m[yi] - g39_s[yi] - 0.014,
+            yi + off,
+            f"{g39_m[yi]:.2f}",
+            ha="right",
+            va="center",
+            fontsize=5.9,
+            color=OI_GREEN,
+            bbox=label_bbox,
+        )
+        ax.text(
+            r39_m[yi] + r39_s[yi] + 0.014,
+            yi + off,
+            f"{r39_m[yi]:.2f}",
+            ha="left",
+            va="center",
+            fontsize=5.9,
+            color="#9A6B00",
+            bbox=label_bbox,
+        )
+
     ax.text(
         1.0 / 3.0,
         3.53,
-        "3-cls chance",
-        fontsize=5.8,
+        "3-cls\n0.33",
+        fontsize=5.6,
         color=OI_BLUE,
         ha="center",
         va="bottom",
-        bbox=chance_bbox,
+        bbox=label_bbox,
     )
     ax.text(
         0.50,
         3.53,
-        "2-cls chance",
-        fontsize=5.8,
+        "2-cls\n0.50",
+        fontsize=5.6,
         color=OI_GREEN,
         ha="center",
         va="bottom",
-        bbox=chance_bbox,
+        bbox=label_bbox,
     )
 
     ax.set_yticks(y_pos)
-    ax.set_yticklabels([MODEL_SHORT[m] for m in models], fontsize=7.6)
+    ax.set_yticklabels([MODEL_SHORT[m] for m in models], fontsize=7.5)
     ax.set_ylim(-0.55, 3.68)
     ax.invert_yaxis()
-    ax.set_xlim(0.25, 1.07)
-    ax.grid(axis="x", color=OI_GRID, linewidth=0.8, zorder=0)
-    ax.grid(axis="y", visible=False)
-    ax.set_xlabel("Balanced Accuracy (mean of 3 seeds)", fontsize=8.3, color=OI_SLATE)
+    ax.set_xlim(0.24, 1.04)
+    ax.set_xlabel("Balanced accuracy (mean ± 1 SD, 3 seeds)", fontsize=8.0, color=OI_SLATE)
     ax.set_title(
-        "A. Split Leakage & Rank Inversion\n(ds004504 N=88 3-cls & ds003969 N=16)",
-        fontsize=9.1,
+        "A. Split Leakage & Rank Inversion\n(ds004504 3-class & ds003969)",
+        fontsize=9.0,
         fontweight="bold",
         color="#0F172A",
         pad=14,
     )
-    ax.legend(
-        loc="upper center",
-        bbox_to_anchor=(0.48, -0.22),
-        ncol=2,
-        frameon=False,
-        fontsize=6.7,
-        columnspacing=0.9,
-        handlelength=1.2,
-    )
     ax.text(
         0.50,
         1.012,
-        "ds004504 rank flips: EEGNet #1→#3, BandPower #4→#1",
+        "ds004504 rank flips: EEGNet #1 → #3, BandPower #4 → #1",
         transform=ax.transAxes,
-        fontsize=6.1,
+        fontsize=6.0,
         color=OI_MUTED,
         ha="center",
         va="bottom",
     )
+    ax.legend(
+        loc="upper center",
+        bbox_to_anchor=(0.48, -0.20),
+        ncol=2,
+        frameon=False,
+        fontsize=6.5,
+        columnspacing=0.9,
+        handletextpad=0.35,
+    )
 
 
 def _plot_panel_b(ax: Any, summary: dict[str, Any]) -> None:
-    """Subject-aware calibration & global T* trade-off on ds004504 groupkfold_5."""
-    _style_axis(ax)
+    """Proper Test NLL before -> after val-only temperature scaling (ds004504 GroupKFold-5)."""
+    _style_axis(ax, grid_axis="x")
 
     t3 = summary["datasets"]["ds004504"]["tasks"]["3class"]["protocols"]["groupkfold_5"]
     tb = summary["datasets"]["ds004504"]["tasks"]["ad_vs_cn"]["protocols"]["groupkfold_5"]
 
     models = list(MODEL_ORDER)
-    x = np.arange(len(models))
-    w = 0.34
+    y_pos = np.arange(len(models), dtype=float)
+    off = 0.16
 
-    pooled = [t3[m]["calibration_oof"]["pooled_ece"]["mean"] for m in models]
-    macro = [t3[m]["calibration_oof"]["subject_macro_ece"]["mean"] for m in models]
-    worsened_3 = [
-        100.0
-        * t3[m]["calibration_oof"]["per_fold_temperature_scaling"][
-            "frac_subjects_worsened_by_global_T"
-        ]["mean"]
-        for m in models
-    ]
-    worsened_b = [
-        100.0
-        * tb[m]["calibration_oof"]["per_fold_temperature_scaling"][
-            "frac_subjects_worsened_by_global_T"
-        ]["mean"]
-        for m in models
-    ]
+    def _extract_ts(task_dict: dict[str, Any], field: str) -> tuple[list[float], list[float]]:
+        means = [
+            task_dict[m]["calibration_oof"]["per_fold_temperature_scaling"][field]["mean"]
+            for m in models
+        ]
+        stds = [
+            task_dict[m]["calibration_oof"]["per_fold_temperature_scaling"][field]["std"]
+            for m in models
+        ]
+        return means, stds
 
-    ax.bar(
-        x - w / 2,
-        pooled,
-        width=w,
-        color=OI_SKY,
-        edgecolor="#FFFFFF",
-        linewidth=0.6,
-        label="Pooled ECE (3-class)",
-        zorder=3,
-    )
-    ax.bar(
-        x + w / 2,
-        macro,
-        width=w,
+    n3_bef_m, n3_bef_s = _extract_ts(t3, "test_nll_before")
+    n3_aft_m, n3_aft_s = _extract_ts(t3, "test_nll_after")
+    nb_bef_m, nb_bef_s = _extract_ts(tb, "test_nll_before")
+    nb_aft_m, nb_aft_s = _extract_ts(tb, "test_nll_after")
+
+    for yi in range(len(models)):
+        ax.plot(
+            [n3_aft_m[yi], n3_bef_m[yi]],
+            [yi - off, yi - off],
+            color="#94A3B8",
+            linewidth=1.7,
+            zorder=2,
+        )
+        ax.plot(
+            [nb_aft_m[yi], nb_bef_m[yi]],
+            [yi + off, yi + off],
+            color="#CBD5E1",
+            linewidth=1.7,
+            zorder=2,
+        )
+
+    ax.errorbar(
+        n3_bef_m,
+        y_pos - off,
+        xerr=n3_bef_s,
+        fmt="o",
         color=OI_VERMILION,
-        edgecolor="#FFFFFF",
-        linewidth=0.6,
-        label="Subject-macro ECE (3-class)",
-        zorder=3,
+        markersize=6.2,
+        elinewidth=1.3,
+        capsize=2.3,
+        label="3-class uncalibrated",
+        zorder=4,
+    )
+    ax.errorbar(
+        n3_aft_m,
+        y_pos - off,
+        xerr=n3_aft_s,
+        fmt="o",
+        color=OI_BLUE,
+        markersize=6.2,
+        elinewidth=1.3,
+        capsize=2.3,
+        label="3-class after val-only T*",
+        zorder=4,
+    )
+    ax.errorbar(
+        nb_bef_m,
+        y_pos + off,
+        xerr=nb_bef_s,
+        fmt="s",
+        color=OI_ORANGE,
+        markersize=5.4,
+        elinewidth=1.3,
+        capsize=2.3,
+        label="AD vs CN uncalibrated",
+        zorder=4,
+    )
+    ax.errorbar(
+        nb_aft_m,
+        y_pos + off,
+        xerr=nb_aft_s,
+        fmt="s",
+        color=OI_GREEN,
+        markersize=5.4,
+        elinewidth=1.3,
+        capsize=2.3,
+        label="AD vs CN after val-only T*",
+        zorder=4,
     )
 
-    for xi, vp, vm, pw in zip(x, pooled, macro, worsened_3, strict=True):
+    label_bbox = {
+        "boxstyle": "square,pad=0.08",
+        "facecolor": "#FFFFFF",
+        "edgecolor": "none",
+        "alpha": 0.92,
+    }
+    for yi in range(len(models)):
         ax.text(
-            xi - w / 2,
-            vp + 0.006,
-            f"{vp:.2f}",
-            ha="center",
-            va="bottom",
-            fontsize=6.4,
+            n3_aft_m[yi] - n3_aft_s[yi] - 0.025,
+            yi - off,
+            f"{n3_aft_m[yi]:.2f}",
+            ha="right",
+            va="center",
+            fontsize=5.9,
             color=OI_BLUE,
             fontweight="bold",
+            bbox=label_bbox,
         )
         ax.text(
-            xi + w / 2,
-            vm + 0.006,
-            f"{vm:.2f}",
-            ha="center",
-            va="bottom",
-            fontsize=6.4,
+            n3_bef_m[yi] + n3_bef_s[yi] + 0.025,
+            yi - off,
+            f"{n3_bef_m[yi]:.2f}",
+            ha="left",
+            va="center",
+            fontsize=5.9,
             color=OI_VERMILION,
             fontweight="bold",
+            bbox=label_bbox,
         )
         ax.text(
-            xi,
-            max(vp, vm) + 0.036,
-            f"T* hurts\n{pw:.0f}% subj",
-            ha="center",
-            va="bottom",
-            fontsize=5.8,
-            color=OI_SLATE,
+            nb_aft_m[yi] - nb_aft_s[yi] - 0.025,
+            yi + off,
+            f"{nb_aft_m[yi]:.2f}",
+            ha="right",
+            va="center",
+            fontsize=5.7,
+            color=OI_GREEN,
+            bbox=label_bbox,
+        )
+        ax.text(
+            nb_bef_m[yi] + nb_bef_s[yi] + 0.025,
+            yi + off,
+            f"{nb_bef_m[yi]:.2f}",
+            ha="left",
+            va="center",
+            fontsize=5.7,
+            color="#9A6B00",
+            bbox=label_bbox,
         )
 
+    ax.axvline(
+        float(np.log(3.0)), color=OI_BLUE, linestyle=":", linewidth=0.95, alpha=0.6, zorder=1
+    )
+    ax.axvline(
+        float(np.log(2.0)), color=OI_GREEN, linestyle="--", linewidth=0.95, alpha=0.6, zorder=1
+    )
     ax.text(
-        0.5,
-        0.965,
-        f"Global T* worsens NLL: {min(worsened_3):.1f}%–{max(worsened_3):.1f}% (3-cls) | "
-        f"{min(worsened_b):.1f}%–{max(worsened_b):.1f}% (AD vs CN)",
-        transform=ax.transAxes,
+        float(np.log(3.0)),
+        3.53,
+        "ln 3",
+        fontsize=5.6,
+        color=OI_BLUE,
         ha="center",
-        va="top",
-        fontsize=6.0,
-        color=OI_SLATE,
-        bbox={
-            "boxstyle": "round,pad=0.25",
-            "facecolor": "#F8FAFC",
-            "edgecolor": "#CBD5E1",
-            "linewidth": 0.7,
-        },
+        va="bottom",
+        bbox=label_bbox,
+    )
+    ax.text(
+        float(np.log(2.0)),
+        3.53,
+        "ln 2",
+        fontsize=5.6,
+        color=OI_GREEN,
+        ha="center",
+        va="bottom",
+        bbox=label_bbox,
     )
 
-    ax.set_xticks(x)
-    ax.set_xticklabels([MODEL_SHORT[m] for m in models], fontsize=7.4)
-    ax.set_ylim(0.0, 0.48)
-    ax.set_ylabel("OOF Expected Calibration Error (ECE)", fontsize=8.3, color=OI_SLATE)
+    ax.set_yticks(y_pos)
+    ax.set_yticklabels([MODEL_SHORT[m] for m in models], fontsize=7.5)
+    ax.set_ylim(-0.55, 3.68)
+    ax.invert_yaxis()
+    ax.set_xlim(0.26, 2.02)
+    ax.set_xlabel("Held-out Test NLL (lower is better; ±1 SD)", fontsize=8.0, color=OI_SLATE)
     ax.set_title(
-        "B. Pooled vs Subject-Macro ECE\n(ds004504 N=88, GroupKFold-5)",
-        fontsize=9.1,
+        "B. Temperature Scaling Improves Test NLL\n(ds004504 GroupKFold-5; val-only T*)",
+        fontsize=9.0,
         fontweight="bold",
         color="#0F172A",
         pad=14,
     )
+    ax.text(
+        0.50,
+        1.012,
+        "Single-label patients: prefer NLL / Brier over per-subject ECE",
+        transform=ax.transAxes,
+        fontsize=5.9,
+        color=OI_MUTED,
+        ha="center",
+        va="bottom",
+    )
     ax.legend(
         loc="upper center",
-        bbox_to_anchor=(0.5, -0.22),
+        bbox_to_anchor=(0.48, -0.20),
         ncol=2,
         frameon=False,
-        fontsize=6.7,
-        handlelength=1.2,
+        fontsize=6.5,
+        columnspacing=0.9,
+        handletextpad=0.35,
     )
 
 
 def _plot_panel_c(ax: Any, summary: dict[str, Any]) -> None:
-    """Real-EEG OOD detection across 3 regimes (log-bandpower, 15 seed-folds)."""
-    _style_axis(ax)
+    """Real-EEG OOD detection across 9 benchmark shift/feature pairs (dot-whisker +-1 SD)."""
+    _style_axis(ax, grid_axis="x")
 
     ood = summary["ood_benchmarks"]
+    cog = ood["same_hardware_cognitive_context_ood_ds006110"]["targets"]
+    cross_3969 = ood["cross_dataset_hardware_shift_control"]["ds004504_id_vs_ds003969_ood"]
+    cross_6110 = ood["cross_dataset_hardware_shift_control"]["ds004504_id_vs_ds006110_ood"]
+    clin = ood["same_hardware_clinical_ood_ds004504"]
+
     regimes = [
+        ("Video EO (logBP)", cog["video_ses01_eyes_open"]["log_bandpower"]),
         (
-            "Video EO\n(ds006110)",
-            ood["same_hardware_cognitive_context_ood_ds006110"]["targets"]["video_ses01_eyes_open"][
-                "log_bandpower"
-            ],
+            "ses-02 cross-day /\npsilocybin (logBP)",
+            cog["resting_state_ses02_psilocybin"]["log_bandpower"],
         ),
-        (
-            "Psilocybin\n(ds006110 s2)",
-            ood["same_hardware_cognitive_context_ood_ds006110"]["targets"][
-                "resting_state_ses02_psilocybin"
-            ]["log_bandpower"],
-        ),
-        (
-            "Cross-ds\n(4504→3969)",
-            ood["cross_dataset_hardware_shift_control"]["ds004504_id_vs_ds003969_ood"][
-                "log_bandpower"
-            ],
-        ),
-        (
-            "Clinical FTD\n(ds004504)",
-            ood["same_hardware_clinical_ood_ds004504"]["log_bandpower"],
-        ),
+        ("Music (logBP)", cog["first_music_ses01"]["log_bandpower"]),
+        ("Meditation (logBP)", cog["guided_meditation_ses01"]["log_bandpower"]),
+        ("ds003969 (logBP)", cross_3969["log_bandpower"]),
+        ("ds003969 (raw V)", cross_3969["raw_volt_spatial_energies"]),
+        ("ds006110 (logBP)", cross_6110["log_bandpower"]),
+        ("FTD (logBP)", clin["log_bandpower"]),
+        ("FTD (logCov)", clin["log_cov_tangent"]),
     ]
 
     labels = [r[0] for r in regimes]
-    x = np.arange(len(labels))
-    w = 0.25
+    y_pos = np.array([0.0, 1.0, 2.0, 3.0, 4.45, 5.45, 6.45, 7.9, 8.9])
+    off = 0.21
 
-    maha = [r[1]["mahalanobis_ledoit_wolf"]["auroc"]["mean"] for r in regimes]
-    knn_raw = [r[1]["knn_l2_raw"]["auroc"]["mean"] for r in regimes]
-    knn_norm = [r[1]["knn_l2_norm"]["auroc"]["mean"] for r in regimes]
+    def _vals(scorer: str) -> tuple[list[float], list[float]]:
+        means = [r[1][scorer]["auroc"]["mean"] for r in regimes]
+        stds = [r[1][scorer]["auroc"]["std"] for r in regimes]
+        return means, stds
 
-    ax.bar(
-        x - w,
-        maha,
-        width=w,
+    maha_m, maha_s = _vals("mahalanobis_ledoit_wolf")
+    knn_raw_m, knn_raw_s = _vals("knn_l2_raw")
+    knn_norm_m, knn_norm_s = _vals("knn_l2_norm")
+
+    ax.axvline(0.50, color=OI_MUTED, linestyle="--", linewidth=0.95, zorder=1)
+    ax.errorbar(
+        maha_m,
+        y_pos - off,
+        xerr=maha_s,
+        fmt="o",
         color=OI_BLUE,
-        edgecolor="#FFFFFF",
-        linewidth=0.6,
+        markersize=4.9,
+        elinewidth=1.15,
+        capsize=2.0,
         label="Mahalanobis (LW)",
-        zorder=3,
+        zorder=4,
     )
-    ax.bar(
-        x,
-        knn_raw,
-        width=w,
-        color=OI_ORANGE,
-        edgecolor="#FFFFFF",
-        linewidth=0.6,
+    ax.errorbar(
+        knn_raw_m,
+        y_pos,
+        xerr=knn_raw_s,
+        fmt="s",
+        color=OI_GREEN,
+        markersize=4.4,
+        elinewidth=1.15,
+        capsize=2.0,
         label="kNN (raw L2)",
-        zorder=3,
+        zorder=4,
     )
-    ax.bar(
-        x + w,
-        knn_norm,
-        width=w,
+    ax.errorbar(
+        knn_norm_m,
+        y_pos + off,
+        xerr=knn_norm_s,
+        fmt="D",
         color=OI_PURPLE,
-        edgecolor="#FFFFFF",
-        linewidth=0.6,
+        markersize=4.1,
+        elinewidth=1.15,
+        capsize=2.0,
         label="kNN (unit-norm)",
-        zorder=3,
+        zorder=4,
     )
 
-    for xi, vm, vr, vn in zip(x, maha, knn_raw, knn_norm, strict=True):
+    # Compact grouped ID headers sitting in the breathing space above each block
+    for y_hdr, hdr in (
+        (-0.54, "ID: ds006110 rest ses-01"),
+        (3.88, "ID: ds004504 (cross-dataset)"),
+        (7.32, "ID: ds004504 AD+CN (clinical)"),
+    ):
         ax.text(
-            xi - w,
-            vm + 0.014,
-            f"{vm:.3f}",
-            ha="center",
+            0.095,
+            y_hdr,
+            hdr,
+            fontsize=5.6,
+            color=OI_MUTED,
+            style="italic",
+            ha="left",
             va="bottom",
-            fontsize=5.8,
-            color=OI_BLUE,
-            fontweight="bold",
-            rotation=90,
-        )
-        ax.text(
-            xi,
-            vr + 0.014,
-            f"{vr:.3f}",
-            ha="center",
-            va="bottom",
-            fontsize=5.7,
-            color="#9A6B00",
-            rotation=90,
-        )
-        ax.text(
-            xi + w,
-            vn + 0.014,
-            f"{vn:.3f}",
-            ha="center",
-            va="bottom",
-            fontsize=5.7,
-            color="#7A3E65",
-            rotation=90,
+            zorder=5,
         )
 
-    ax.axhline(0.50, color=OI_MUTED, linestyle="--", linewidth=0.9, zorder=2)
+    # Light group separator lines between the 3 OOD regimes
+    ax.axhline(3.52, color="#CBD5E1", linestyle="-", linewidth=0.7, zorder=1)
+    ax.axhline(6.98, color="#CBD5E1", linestyle="-", linewidth=0.7, zorder=1)
+
+    # Right-aligned bold blue LW AUROC column matching benchmark_overview.png Panel D
     ax.text(
-        3.52,
-        0.50,
-        "rand\n0.50",
-        fontsize=5.5,
-        color=OI_MUTED,
-        ha="left",
-        va="center",
+        1.075,
+        -0.54,
+        "LW",
+        transform=ax.get_yaxis_transform(),
+        fontsize=6.4,
+        fontweight="bold",
+        color=OI_BLUE,
+        ha="right",
+        va="bottom",
+        clip_on=False,
     )
+    for yi, m_val in zip(y_pos, maha_m, strict=True):
+        ax.text(
+            1.075,
+            yi,
+            f"{m_val:.2f}",
+            transform=ax.get_yaxis_transform(),
+            fontsize=6.2,
+            fontweight="bold",
+            color=OI_BLUE,
+            ha="right",
+            va="center",
+            clip_on=False,
+        )
 
-    ax.set_xticks(x)
-    ax.set_xticklabels(labels, fontsize=7.3)
-    ax.set_xlim(-0.52, 3.85)
-    ax.set_ylim(0.25, 1.07)
-    ax.set_ylabel("OOD AUROC (higher is OOD)", fontsize=8.3, color=OI_SLATE)
+    ax.set_yticks(y_pos)
+    ax.set_yticklabels(labels, fontsize=6.4)
+    ax.set_ylim(-0.82, 9.42)
+    ax.invert_yaxis()
+    ax.set_xlim(0.08, 1.02)
+    ax.set_xlabel("OOD AUROC (mean ± 1 SD, 15 seed-folds)", fontsize=8.0, color=OI_SLATE)
     ax.set_title(
-        "C. Real-EEG OOD Detection\n(log-bandpower, 15 seed-folds)",
-        fontsize=9.1,
+        "C. Real-EEG OOD Detection\n(9 shift / feature pairs)",
+        fontsize=9.0,
         fontweight="bold",
         color="#0F172A",
         pad=14,
     )
+    ax.text(
+        0.50,
+        1.012,
+        "Dashed line = chance (0.50); higher means better OOD separation",
+        transform=ax.transAxes,
+        fontsize=5.8,
+        color=OI_MUTED,
+        ha="center",
+        va="bottom",
+    )
     ax.legend(
         loc="upper center",
-        bbox_to_anchor=(0.5, -0.22),
+        bbox_to_anchor=(0.45, -0.20),
         ncol=3,
         frameon=False,
-        fontsize=6.5,
-        columnspacing=0.8,
-        handlelength=1.1,
+        fontsize=6.3,
+        columnspacing=0.75,
+        handletextpad=0.32,
     )
 
 
@@ -792,8 +1067,8 @@ def render_overview_figure(summary: dict[str, Any], out_path: Path, dpi: int = 3
     fig, axes = plt.subplots(
         1,
         3,
-        figsize=(14.4, 5.15),
-        gridspec_kw={"width_ratios": [1.12, 1.06, 1.04], "wspace": 0.30},
+        figsize=(15.4, 5.6),
+        gridspec_kw={"width_ratios": [1.06, 1.06, 1.12], "wspace": 0.43},
     )
 
     _plot_panel_a(axes[0], summary)
@@ -801,24 +1076,28 @@ def render_overview_figure(summary: dict[str, Any], out_path: Path, dpi: int = 3
     _plot_panel_c(axes[2], summary)
 
     fig.suptitle(
-        "eeg-leakguard v0.2.0 — Real OpenNeuro EEG Audits (N = 116 participants)",
+        "eeg-leakguard v0.2.1 — OpenNeuro EEG Validation Summary (N = 116 participants)",
         fontsize=11.6,
         fontweight="bold",
         color="#0F172A",
         y=0.955,
     )
+    n45_ep = int(summary["datasets"]["ds004504"]["tasks"]["3class"]["n_epochs_kept"])
+    n39_ep = int(summary["datasets"]["ds003969"]["n_epochs_kept"])
+    n61_ep = int(summary["datasets"]["ds006110"]["n_epochs_kept"])
     fig.text(
         0.5,
         0.025,
-        f"data_source={summary['data_source']}  |  "
-        "ds004504 v1.0.9 (N=88, 33,006 ep) · ds003969 v1.0.0 (N=16, 8,906 ep) · "
-        "ds006110 v1.2.2 (N=12, 12,365 ep)  |  1–45 Hz, CAR, 128 Hz, 4 s (50% overlap)",
+        f"OpenNeuro CC0: ds004504 v1.0.9 (N = 88, {n45_ep:,} epochs) · "
+        f"ds003969 v1.0.0 (N = 16, {n39_ep:,} epochs) · "
+        f"ds006110 v1.2.2 (N = 12, {n61_ep:,} epochs)  |  "
+        "1–45 Hz bandpass, CAR, 128 Hz, 4 s windows (50% overlap)",
         ha="center",
         va="bottom",
-        fontsize=6.9,
+        fontsize=6.8,
         color=OI_MUTED,
     )
-    fig.subplots_adjust(left=0.075, right=0.985, top=0.81, bottom=0.255)
+    fig.subplots_adjust(left=0.072, right=0.955, top=0.815, bottom=0.255)
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_path, dpi=dpi, format="png", facecolor="#FFFFFF")

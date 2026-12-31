@@ -13,53 +13,45 @@ from typing import Any, Literal
 
 import numpy as np
 from numpy.typing import ArrayLike
-from scipy.optimize import minimize_scalar
-from scipy.special import logsumexp
+from scipy.optimize import minimize, minimize_scalar
 
+from eeg_leakguard._validation import (
+    log_softmax as _log_softmax,
+)
+from eeg_leakguard._validation import (
+    resolve_module_status as _resolve_module_status,
+)
+from eeg_leakguard._validation import (
+    softmax as _softmax,
+)
+from eeg_leakguard._validation import (
+    validate_1d_categorical as _validate_1d_categorical,
+)
+from eeg_leakguard._validation import (
+    validate_and_promote_logits as _validate_and_promote_logits,
+)
+from eeg_leakguard._validation import (
+    validate_and_promote_probs as _validate_and_promote_probs,
+)
+from eeg_leakguard._validation import (
+    validate_finite_float as _validate_finite_float,
+)
+from eeg_leakguard._validation import (
+    validate_int_labels as _validate_int_labels,
+)
+from eeg_leakguard._validation import (
+    validate_positive_int as _validate_positive_int,
+)
 from eeg_leakguard.schema import (
-    AuditStatus,
     CalibrationAuditResult,
     Finding,
     Severity,
     TemperatureScalingResult,
 )
 
-_PROB_BOUND_TOL: float = 1e-6
-_PROB_SUM_TOL: float = 1e-3
 _NLL_PROB_EPS: float = 1e-15
-
-
-def _validate_positive_int(value: Any, *, name: str, minimum: int = 1) -> int:
-    """Validate that ``value`` is a non-boolean integer >= ``minimum``."""
-    if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
-        raise ValueError(f"{name} must be an integer >= {minimum}, got {type(value).__name__}.")
-    ival = int(value)
-    if ival < minimum:
-        raise ValueError(f"{name} must be >= {minimum}, got {ival}.")
-    return ival
-
-
-def _validate_finite_float(
-    value: Any,
-    *,
-    name: str,
-    minimum: float | None = None,
-    maximum: float | None = None,
-    strictly_positive: bool = False,
-) -> float:
-    """Validate that ``value`` is a finite non-boolean float within bounds."""
-    if isinstance(value, bool) or not isinstance(value, (int, float, np.integer, np.floating)):
-        raise ValueError(f"{name} must be a finite float, got {type(value).__name__}.")
-    fval = float(value)
-    if not math.isfinite(fval):
-        raise ValueError(f"{name} must be finite, got {value!r}.")
-    if strictly_positive and fval <= 0.0:
-        raise ValueError(f"{name} must be strictly positive, got {fval}.")
-    if minimum is not None and fval < minimum:
-        raise ValueError(f"{name} must be >= {minimum}, got {fval}.")
-    if maximum is not None and fval > maximum:
-        raise ValueError(f"{name} must be <= {maximum}, got {fval}.")
-    return fval
+_COX_PROB_EPS: float = 1e-7
+_COX_L2_PENALTY: float = 1e-8
 
 
 def _validate_y_true(
@@ -69,143 +61,12 @@ def _validate_y_true(
     name: str = "y_true",
 ) -> np.ndarray:
     """Validate 1D integer class labels in ``{0, ..., n_classes - 1}``."""
-    arr = np.asarray(y_true)
-    if arr.ndim != 1:
-        raise ValueError(f"{name} must be a 1D array, got shape {arr.shape}.")
-    if arr.size == 0:
-        raise ValueError(f"{name} must be non-empty.")
-    if arr.dtype.kind == "b":
-        raise ValueError(f"{name} must contain integer class labels, not booleans.")
-    if arr.dtype.kind in ("i", "u"):
-        y = arr.astype(np.int64, copy=False)
-    elif arr.dtype.kind == "f":
-        if not np.all(np.isfinite(arr)):
-            raise ValueError(f"{name} contains NaN or Inf values.")
-        if not np.all(np.floor(arr) == arr):
-            raise ValueError(f"{name} must contain integer class labels, got non-integer floats.")
-        y = arr.astype(np.int64)
-    else:
-        raise ValueError(f"{name} must contain integer class labels, got dtype {arr.dtype}.")
-
-    if np.any(y < 0):
-        raise ValueError(f"{name} must contain non-negative class indices.")
-    if n_classes is not None and np.any(y >= n_classes):
-        raise ValueError(
-            f"{name} contains class index >= {n_classes}; expected labels in [0, {n_classes - 1}]."
-        )
-    return y
-
-
-def _validate_and_promote_probs(probs: ArrayLike, *, name: str = "probs") -> np.ndarray:
-    """Validate predicted probabilities and promote 1D binary inputs to ``(N, 2)``."""
-    arr = np.asarray(probs)
-    if arr.dtype.kind not in ("i", "u", "f"):
-        raise ValueError(f"{name} must be a numeric array, got dtype {arr.dtype}.")
-    arr_f = arr.astype(np.float64, copy=False)
-    if arr_f.size == 0:
-        raise ValueError(f"{name} must be non-empty.")
-    if not np.all(np.isfinite(arr_f)):
-        raise ValueError(f"{name} contains NaN or Inf values.")
-
-    if arr_f.ndim == 1:
-        if np.any(arr_f < -_PROB_BOUND_TOL) or np.any(arr_f > 1.0 + _PROB_BOUND_TOL):
-            raise ValueError(
-                f"1D {name} values must lie in [0, 1] (within tolerance {_PROB_BOUND_TOL})."
-            )
-        p_pos = np.clip(arr_f, 0.0, 1.0)
-        return np.column_stack((1.0 - p_pos, p_pos))
-
-    if arr_f.ndim == 2:
-        if arr_f.shape[1] < 2:
-            raise ValueError(
-                f"2D {name} must have at least 2 class columns, got shape {arr_f.shape}. "
-                "Pass a 1D array of shape (N,) for binary positive-class probabilities."
-            )
-        if np.any(arr_f < -_PROB_BOUND_TOL) or np.any(arr_f > 1.0 + _PROB_BOUND_TOL):
-            raise ValueError(
-                f"{name} entries must lie in [0, 1] (within tolerance {_PROB_BOUND_TOL})."
-            )
-        row_sums = np.sum(arr_f, axis=1)
-        if np.any(np.abs(row_sums - 1.0) > _PROB_SUM_TOL):
-            max_dev = float(np.max(np.abs(row_sums - 1.0)))
-            raise ValueError(
-                f"{name} rows must sum to 1.0 within {_PROB_SUM_TOL}; "
-                f"observed max deviation {max_dev:.6g}."
-            )
-        out = np.clip(arr_f, 0.0, 1.0)
-        clipped_sums = np.sum(out, axis=1)
-        needs_renorm = clipped_sums != 1.0
-        if np.any(needs_renorm):
-            out = out.copy()
-            out[needs_renorm] /= clipped_sums[needs_renorm, None]
-            out = np.clip(out, 0.0, 1.0)
-        return out
-
-    raise ValueError(f"{name} must be a 1D or 2D array, got shape {arr_f.shape}.")
-
-
-def _validate_and_promote_logits(logits: ArrayLike, *, name: str = "logits") -> np.ndarray:
-    """Validate raw logits and promote 1D binary logits ``z`` to ``[0.0, z]``."""
-    arr = np.asarray(logits)
-    if arr.dtype.kind not in ("i", "u", "f"):
-        raise ValueError(f"{name} must be a numeric array, got dtype {arr.dtype}.")
-    arr_f = arr.astype(np.float64, copy=False)
-    if arr_f.size == 0:
-        raise ValueError(f"{name} must be non-empty.")
-    if not np.all(np.isfinite(arr_f)):
-        raise ValueError(f"{name} contains NaN or Inf values.")
-
-    if arr_f.ndim == 1:
-        return np.column_stack((np.zeros_like(arr_f), arr_f))
-
-    if arr_f.ndim == 2:
-        if arr_f.shape[1] < 2:
-            raise ValueError(
-                f"2D {name} must have at least 2 class columns, got shape {arr_f.shape}. "
-                "Pass a 1D array of shape (N,) for binary logits."
-            )
-        return arr_f
-
-    raise ValueError(f"{name} must be a 1D or 2D array, got shape {arr_f.shape}.")
+    return _validate_int_labels(y_true, name=name, n_classes=n_classes, allow_negative=False)
 
 
 def _validate_subjects(subjects: ArrayLike, *, n_samples: int) -> list[str]:
     """Validate 1D subject identifiers and convert deterministically to strings."""
-    arr = np.asarray(subjects)
-    if arr.ndim != 1:
-        raise ValueError(f"subjects must be a 1D array, got shape {arr.shape}.")
-    if arr.size != n_samples:
-        raise ValueError(
-            f"subjects length ({arr.size}) does not match sample count ({n_samples})."
-        )
-    if arr.dtype.kind == "f" and not np.all(np.isfinite(arr)):
-        raise ValueError("subjects contains NaN or Inf values.")
-
-    out: list[str] = []
-    for item in arr.tolist():
-        if item is None:
-            raise ValueError("subjects must not contain None values.")
-        if isinstance(item, float) and not math.isfinite(item):
-            raise ValueError("subjects contains NaN or Inf values.")
-        out.append(str(item))
-    return out
-
-
-def _softmax(logits: np.ndarray, *, temperature: float = 1.0) -> np.ndarray:
-    """Numerically stable row-wise softmax ``softmax(logits / temperature)``."""
-    row_max = np.max(logits, axis=1, keepdims=True)
-    shifted = (logits - row_max) / temperature
-    exp_shifted = np.exp(shifted)
-    probs = exp_shifted / np.sum(exp_shifted, axis=1, keepdims=True)
-    return np.clip(probs, 0.0, 1.0)
-
-
-def _log_softmax(logits: np.ndarray, *, temperature: float = 1.0) -> np.ndarray:
-    """Numerically stable row-wise log-softmax ``log_softmax(logits / temperature)``."""
-    row_max = np.max(logits, axis=1, keepdims=True)
-    shifted = (logits - row_max) / temperature
-    lse = logsumexp(shifted, axis=1, keepdims=True)
-    return shifted - lse
+    return _validate_1d_categorical(subjects, name="subjects", expected_len=n_samples)
 
 
 def _compute_brier_score(y_true: np.ndarray, probs: np.ndarray) -> float:
@@ -480,6 +341,153 @@ def compute_subject_ece(
         "excluded_subjects": excluded_subjects,
         "per_subject_ece": per_subject_ece,
     }
+
+
+def _fit_cox_logistic_calibration(
+    probs_pos: np.ndarray,
+    targets: np.ndarray,
+) -> tuple[float | None, float | None]:
+    """Fit Cox logistic recalibration ``logit(P(y=1)) = a + b * logit(p)`` via L-BFGS-B."""
+    y_f = targets.astype(np.float64, copy=False)
+    if y_f.size < 4 or np.unique(targets).size < 2:
+        return None, None
+    p_clip = np.clip(probs_pos, _COX_PROB_EPS, 1.0 - _COX_PROB_EPS)
+    eta = np.log(p_clip / (1.0 - p_clip))
+    if float(np.std(eta)) < 1e-12:
+        return None, None
+
+    def _obj_and_grad(params: np.ndarray) -> tuple[float, np.ndarray]:
+        a, b = float(params[0]), float(params[1])
+        z = a + b * eta
+        loss = float(
+            np.mean(np.logaddexp(0.0, z) - y_f * z)
+            + _COX_L2_PENALTY * (a * a + (b - 1.0) * (b - 1.0))
+        )
+        # Numerically stable sigmoid(z)
+        sig = np.where(z >= 0.0, 1.0 / (1.0 + np.exp(-z)), np.exp(z) / (1.0 + np.exp(z)))
+        err = (sig - y_f) / float(y_f.size)
+        grad_a = float(np.sum(err)) + 2.0 * _COX_L2_PENALTY * a
+        grad_b = float(np.sum(err * eta)) + 2.0 * _COX_L2_PENALTY * (b - 1.0)
+        return loss, np.array([grad_a, grad_b], dtype=np.float64)
+
+    opt = minimize(
+        _obj_and_grad,
+        x0=np.array([0.0, 1.0], dtype=np.float64),
+        jac=True,
+        method="L-BFGS-B",
+        bounds=[(-20.0, 20.0), (-20.0, 20.0)],
+    )
+    if not np.all(np.isfinite(opt.x)):
+        return None, None
+    return float(opt.x[0]), float(opt.x[1])
+
+
+def _subject_level_calibration_from_probs(
+    probs_2d: np.ndarray,
+    y: np.ndarray,
+    subj_list: list[str],
+) -> dict[str, Any]:
+    """Aggregate epoch probabilities per single-label subject and compute proper/Cox metrics."""
+    indices_by_subject: dict[str, list[int]] = {}
+    for idx, subj in enumerate(subj_list):
+        indices_by_subject.setdefault(subj, []).append(idx)
+
+    subj_probs_rows: list[np.ndarray] = []
+    subj_labels: list[int] = []
+    for subj in sorted(indices_by_subject):
+        idxs = np.asarray(indices_by_subject[subj], dtype=np.int64)
+        uniq = np.unique(y[idxs])
+        if uniq.size != 1:
+            raise ValueError(
+                f"Subject {subj!r} has {uniq.size} unique ground-truth labels; "
+                "compute_subject_level_calibration requires exactly one label per subject."
+            )
+        subj_probs_rows.append(np.mean(probs_2d[idxs], axis=0))
+        subj_labels.append(int(uniq[0]))
+
+    p_subj = np.vstack(subj_probs_rows)
+    y_subj = np.asarray(subj_labels, dtype=np.int64)
+    preds_subj = np.argmax(p_subj, axis=1)
+    n_subjects = int(y_subj.size)
+    n_classes = int(probs_2d.shape[1])
+
+    subject_acc = float(np.mean(preds_subj == y_subj))
+    present_classes = np.unique(y_subj)
+    recalls = [float(np.mean(preds_subj[y_subj == c] == c)) for c in present_classes]
+    subject_bal_acc = float(np.mean(recalls))
+    subject_brier = _compute_brier_score(y_subj, p_subj)
+    subject_nll = _compute_nll_from_probs(y_subj, p_subj)
+
+    cal_method: str | None = None
+    if n_classes == 2:
+        intercept, slope = _fit_cox_logistic_calibration(p_subj[:, 1], y_subj)
+        if intercept is not None or slope is not None:
+            cal_method = "cox_binary_logistic"
+    else:
+        top_probs = p_subj[np.arange(n_subjects), preds_subj]
+        top_correct = (preds_subj == y_subj).astype(np.int64)
+        intercept, slope = _fit_cox_logistic_calibration(top_probs, top_correct)
+        if intercept is not None or slope is not None:
+            cal_method = "cox_top_label_logistic"
+
+    return {
+        "n_subjects": n_subjects,
+        "n_classes": n_classes,
+        "subject_accuracy": subject_acc,
+        "subject_balanced_accuracy": subject_bal_acc,
+        "subject_brier": subject_brier,
+        "subject_nll": subject_nll,
+        "calibration_intercept": intercept,
+        "calibration_slope": slope,
+        "calibration_method": cal_method,
+    }
+
+
+def compute_subject_level_calibration(
+    logits: ArrayLike,
+    y_true: ArrayLike,
+    subjects: ArrayLike,
+    *,
+    temperature: float = 1.0,
+) -> dict[str, Any]:
+    """Compute subject-aggregated calibration metrics for single-label-per-subject cohorts.
+
+    Averages predicted epoch probabilities per subject (``mean_{i in s} softmax(z_i / T)``)
+    and evaluates them against each subject's unique ground-truth label without
+    multi-bin plug-in ECE bias. Reports subject-level accuracy, balanced accuracy,
+    Brier score, NLL, and Cox logistic recalibration intercept and slope (binary
+    for ``C == 2``; top-label correctness for ``C > 2``).
+
+    Parameters
+    ----------
+    logits : ArrayLike
+        Raw logits of shape ``(N, C)`` or ``(N,)`` (binary).
+    y_true : ArrayLike
+        1D integer ground-truth class labels of shape ``(N,)`` with exactly one
+        unique label per subject.
+    subjects : ArrayLike
+        1D subject identifiers of shape ``(N,)``.
+    temperature : float, default=1.0
+        Positive temperature applied before softmax aggregation.
+
+    Returns
+    -------
+    dict[str, Any]
+        Dictionary with ``n_subjects``, ``n_classes``, ``subject_accuracy``,
+        ``subject_balanced_accuracy``, ``subject_brier``, ``subject_nll``,
+        ``calibration_intercept``, ``calibration_slope``, and
+        ``calibration_method``.
+    """
+    temp = _validate_finite_float(temperature, name="temperature", strictly_positive=True)
+    logits_2d = _validate_and_promote_logits(logits, name="logits")
+    y = _validate_y_true(y_true, n_classes=logits_2d.shape[1], name="y_true")
+    if y.shape[0] != logits_2d.shape[0]:
+        raise ValueError(
+            f"y_true length ({y.shape[0]}) does not match logits row count ({logits_2d.shape[0]})."
+        )
+    subj_list = _validate_subjects(subjects, n_samples=y.shape[0])
+    probs_2d = _softmax(logits_2d, temperature=temp)
+    return _subject_level_calibration_from_probs(probs_2d, y, subj_list)
 
 
 class TemperatureScaler:
@@ -769,6 +777,27 @@ def audit_calibration(
     pooled_ece, reliability_bins = compute_ece(
         y, probs_2d, n_bins=n_bins_int, strategy=binning_strategy
     )
+    pooled_min_recommended = max(100, 10 * n_bins_int)
+    if n_samples < pooled_min_recommended:
+        findings.append(
+            Finding(
+                code="CALIBRATION_SMALL_POOLED_SAMPLE_BIAS",
+                module="calibration",
+                severity=Severity.INFO,
+                category="info",
+                message=(
+                    f"Total sample count (n_samples={n_samples}) is below "
+                    f"max(100, 10 * n_bins) = {pooled_min_recommended}; plug-in "
+                    f"{n_bins_int}-bin pooled ECE has finite-sample upward bias. "
+                    "Prefer proper scoring rules (Brier/NLL) or Cox logistic calibration."
+                ),
+                details={
+                    "n_samples": n_samples,
+                    "n_bins": n_bins_int,
+                    "recommended_min_samples": pooled_min_recommended,
+                },
+            )
+        )
     brier_score = _compute_brier_score(y, probs_2d)
     if use_logits_nll:
         assert logits_2d is not None
@@ -788,6 +817,10 @@ def audit_calibration(
     single_class_subjects: list[str] = []
     n_subjects_evaluated: int | None = None
     test_subj_list: list[str] | None = None
+    subj_res: dict[str, Any] | None = None
+    subject_level_summary: dict[str, Any] | None = None
+    single_class_dominant = False
+    all_test_subjects_single_label = False
 
     if subjects is not None:
         test_subj_list = _validate_subjects(subjects, n_samples=n_samples)
@@ -835,24 +868,81 @@ def audit_calibration(
             for subj, stats in per_subject_ece.items()
             if int(stats["n_classes_present"]) < 2
         ]
+        single_class_frac = (
+            len(single_class_subjects) / len(per_subject_ece) if per_subject_ece else 0.0
+        )
+        single_class_dominant = bool(single_class_subjects) and single_class_frac >= 0.5
+
         if single_class_subjects:
-            findings.append(
-                Finding(
-                    code="CALIBRATION_SINGLE_CLASS_SUBJECT",
-                    module="calibration",
-                    severity=Severity.INFO,
-                    category="info",
-                    message=(
-                        f"{len(single_class_subjects)} evaluated subject(s) contain only a "
-                        "single ground-truth class."
-                    ),
-                    details={"subjects": single_class_subjects},
+            if single_class_dominant:
+                findings.append(
+                    Finding(
+                        code="CALIBRATION_SINGLE_CLASS_SUBJECT",
+                        module="calibration",
+                        severity=Severity.WARNING,
+                        category="quality",
+                        message=(
+                            f"{len(single_class_subjects)}/{len(per_subject_ece)} "
+                            f"({single_class_frac:.0%}) evaluated subject(s) contain only a "
+                            "single ground-truth class. On single-label subjects, per-subject "
+                            "ECE conflates classification error with confidence and does not "
+                            "vanish even under a calibrated oracle "
+                            "(for binary constant confidence c and acc_s in {0, 1}, "
+                            "E[ECE_s(c)] = acc + c * (1 - 2 * acc)); pooled-vs-macro ECE "
+                            "divergence is suppressed. Use subject_macro_brier, "
+                            "subject_macro_nll, and subject_level_summary / "
+                            "compute_subject_level_calibration instead."
+                        ),
+                        details={
+                            "subjects": single_class_subjects,
+                            "fraction_single_class": single_class_frac,
+                            "divergence_suppressed": True,
+                        },
+                    )
                 )
+            else:
+                findings.append(
+                    Finding(
+                        code="CALIBRATION_SINGLE_CLASS_SUBJECT",
+                        module="calibration",
+                        severity=Severity.INFO,
+                        category="info",
+                        message=(
+                            f"{len(single_class_subjects)} evaluated subject(s) contain only a "
+                            "single ground-truth class."
+                        ),
+                        details={
+                            "subjects": single_class_subjects,
+                            "fraction_single_class": single_class_frac,
+                            "divergence_suppressed": False,
+                        },
+                    )
+                )
+
+        # Attach subject-aggregated metrics when every subject has a single unique label
+        # (or on the single-class evaluated subset when single_class_dominant holds).
+        all_labels_by_subj: dict[str, set[int]] = {}
+        for idx, s_id in enumerate(test_subj_list):
+            all_labels_by_subj.setdefault(s_id, set()).add(int(y[idx]))
+        all_test_subjects_single_label = bool(all_labels_by_subj) and all(
+            len(ls) == 1 for ls in all_labels_by_subj.values()
+        )
+        if all_test_subjects_single_label:
+            subject_level_summary = _subject_level_calibration_from_probs(
+                probs_2d, y, test_subj_list
             )
+        elif single_class_dominant:
+            sc_set = set(single_class_subjects)
+            sc_mask = np.array([s in sc_set for s in test_subj_list], dtype=bool)
+            sc_subj = [s for s in test_subj_list if s in sc_set]
+            subject_level_summary = _subject_level_calibration_from_probs(
+                probs_2d[sc_mask], y[sc_mask], sc_subj
+            )
+            subject_level_summary["subset"] = "single_class_evaluated_only"
 
         if subject_macro_ece is not None:
             pooled_vs_macro_gap = float(abs(subject_macro_ece - pooled_ece))
-            if pooled_vs_macro_gap > max_gap_val:
+            if pooled_vs_macro_gap > max_gap_val and not single_class_dominant:
                 findings.append(
                     Finding(
                         code="CALIBRATION_POOLED_MACRO_DIVERGENCE",
@@ -880,7 +970,7 @@ def audit_calibration(
                 if int(stats["n_samples"]) < recommended_min
             ]
             if small_subjects:
-                gap_exceeded = pooled_vs_macro_gap > max_gap_val
+                gap_exceeded = (pooled_vs_macro_gap > max_gap_val) and not single_class_dominant
                 min_obs = min(int(per_subject_ece[s]["n_samples"]) for s in small_subjects)
                 findings.append(
                     Finding(
@@ -923,7 +1013,11 @@ def audit_calibration(
         exceeded: dict[str, float] = {}
         if pooled_ece > max_ece_val:
             exceeded["pooled_ece"] = pooled_ece
-        if subject_macro_ece is not None and subject_macro_ece > max_ece_val:
+        if (
+            subject_macro_ece is not None
+            and subject_macro_ece > max_ece_val
+            and not single_class_dominant
+        ):
             exceeded["subject_macro_ece"] = subject_macro_ece
         if exceeded:
             metrics_str = ", ".join(f"{k}={v:.4f}" for k, v in exceeded.items())
@@ -963,6 +1057,37 @@ def audit_calibration(
             val_subj_list = _validate_subjects(val_subjects, n_samples=val_y.shape[0])
 
         scaler = TemperatureScaler().fit(val_logits_2d, val_y)
+        hit_max = abs(scaler.temperature_ - scaler.max_temperature) <= 1e-3 * scaler.max_temperature
+        hit_min = abs(scaler.temperature_ - scaler.min_temperature) <= 1e-3 * scaler.min_temperature
+        if hit_max or hit_min:
+            bound_name = "max_temperature" if hit_max else "min_temperature"
+            bound_val = scaler.max_temperature if hit_max else scaler.min_temperature
+            hint = (
+                "T* at the upper bound often indicates near-chance logits with little "
+                "discriminative signal (pushing probabilities toward uniform)."
+                if hit_max
+                else "T* at the lower bound indicates near-separable validation logits "
+                "pushing probabilities toward hard one-hot predictions."
+            )
+            findings.append(
+                Finding(
+                    code="CALIBRATION_TEMPERATURE_BOUND_HIT",
+                    module="calibration",
+                    severity=Severity.INFO,
+                    category="info",
+                    message=(
+                        f"Fitted temperature T*={scaler.temperature_:.4f} reached the "
+                        f"{bound_name} bound ({bound_val:.4g}). {hint}"
+                    ),
+                    details={
+                        "temperature": scaler.temperature_,
+                        "bound": bound_name,
+                        "bound_value": bound_val,
+                        "min_temperature": scaler.min_temperature,
+                        "max_temperature": scaler.max_temperature,
+                    },
+                )
+            )
         test_probs_before = _softmax(logits_2d, temperature=1.0)
         test_probs_after = scaler.transform(logits_2d)
 
@@ -979,24 +1104,46 @@ def audit_calibration(
 
         test_subj_before: float | None = None
         test_subj_after: float | None = None
+        test_subj_nll_before: float | None = None
+        test_subj_nll_after: float | None = None
+        test_subj_brier_before: float | None = None
+        test_subj_brier_after: float | None = None
+        test_subj_level_after: dict[str, Any] | None = None
         if test_subj_list is not None:
-            test_subj_before = compute_subject_ece(
-                y,
-                test_probs_before,
-                test_subj_list,
-                logits=logits_2d,
-                n_bins=n_bins_int,
-                strategy=binning_strategy,
-                min_samples_per_subject=min_samples_int,
-            )["subject_macro_ece"]
-            test_subj_after = compute_subject_ece(
+            if all_test_subjects_single_label:
+                test_subj_level_after = _subject_level_calibration_from_probs(
+                    test_probs_after, y, test_subj_list
+                )
+            if probs is None and subj_res is not None:
+                subj_before_res = subj_res
+            else:
+                subj_before_res = compute_subject_ece(
+                    y,
+                    test_probs_before,
+                    test_subj_list,
+                    logits=logits_2d,
+                    n_bins=n_bins_int,
+                    strategy=binning_strategy,
+                    min_samples_per_subject=min_samples_int,
+                )
+            scaled_logits = (
+                logits_2d - np.max(logits_2d, axis=1, keepdims=True)
+            ) / scaler.temperature_
+            subj_after_res = compute_subject_ece(
                 y,
                 test_probs_after,
                 test_subj_list,
+                logits=scaled_logits,
                 n_bins=n_bins_int,
                 strategy=binning_strategy,
                 min_samples_per_subject=min_samples_int,
-            )["subject_macro_ece"]
+            )
+            test_subj_before = subj_before_res["subject_macro_ece"]
+            test_subj_after = subj_after_res["subject_macro_ece"]
+            test_subj_nll_before = subj_before_res["subject_macro_nll"]
+            test_subj_nll_after = subj_after_res["subject_macro_nll"]
+            test_subj_brier_before = subj_before_res["subject_macro_brier"]
+            test_subj_brier_after = subj_after_res["subject_macro_brier"]
 
         temperature_scaling = TemperatureScalingResult(
             fit_split="val",
@@ -1011,6 +1158,11 @@ def audit_calibration(
             test_nll_after=test_nll_after,
             test_brier_before=test_brier_before,
             test_brier_after=test_brier_after,
+            test_subject_macro_nll_before=test_subj_nll_before,
+            test_subject_macro_nll_after=test_subj_nll_after,
+            test_subject_macro_brier_before=test_subj_brier_before,
+            test_subject_macro_brier_after=test_subj_brier_after,
+            test_subject_level_after=test_subj_level_after,
             converged=scaler.converged_,
         )
 
@@ -1034,20 +1186,18 @@ def audit_calibration(
                 )
             )
 
-    if any(f.severity == Severity.ERROR for f in findings):
-        status = AuditStatus.FAIL
-    elif any(f.severity == Severity.WARNING for f in findings):
-        status = AuditStatus.WARN
-    else:
-        status = AuditStatus.PASS
+    status = _resolve_module_status(findings)
 
     preds = np.argmax(probs_2d, axis=1)
     summary: dict[str, Any] = {
         "accuracy": float(np.mean(preds == y)),
         "avg_confidence": float(np.mean(np.max(probs_2d, axis=1))),
         "gap_flagged": bool(
-            pooled_vs_macro_gap is not None and pooled_vs_macro_gap > max_gap_val
+            pooled_vs_macro_gap is not None
+            and pooled_vs_macro_gap > max_gap_val
+            and not single_class_dominant
         ),
+        "divergence_suppressed_single_class": single_class_dominant,
         "ece_threshold_exceeded": any(
             f.code == "CALIBRATION_ECE_THRESHOLD_EXCEEDED" for f in findings
         ),
@@ -1077,6 +1227,7 @@ def audit_calibration(
         reliability_bins=reliability_bins,
         per_subject_ece=per_subject_ece,
         temperature_scaling=temperature_scaling,
+        subject_level_summary=subject_level_summary,
         findings=findings,
         summary=summary,
     )
@@ -1086,5 +1237,6 @@ __all__ = [
     "audit_calibration",
     "compute_ece",
     "compute_subject_ece",
+    "compute_subject_level_calibration",
     "TemperatureScaler",
 ]

@@ -44,7 +44,7 @@ def _run_subprocess(args: list[str]) -> subprocess.CompletedProcess[str]:
 
 
 def _assert_strict_rfc8259_and_no_abs_paths(raw_json: str, tmp_path: Path) -> AuditReport:
-    """Validate strict RFC-8259 JSON, round-trip via AuditReport, and block path leaks."""
+    """Validate strict JSON, round-trip via AuditReport, and block path leaks."""
     assert "NaN" not in raw_json
     assert "Infinity" not in raw_json
     assert str(tmp_path) not in raw_json

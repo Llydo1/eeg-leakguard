@@ -216,9 +216,9 @@ def test_strict_rfc8259_json_no_nan_or_inf() -> None:
     with pytest.raises(ValueError, match="Non-finite float"):
         report.to_json(strict_finite=True)
 
-    # from_json() must reject non-RFC-8259 JSON payloads containing bare NaN / Infinity
+    # from_json() must reject non-standard JSON payloads containing bare NaN / Infinity
     bad_payload = serialized.replace('"auroc": null', '"auroc": NaN')
-    with pytest.raises(ValueError, match="Non-RFC-8259"):
+    with pytest.raises(ValueError, match="Non-standard"):
         AuditReport.from_json(bad_payload)
 
 
@@ -400,7 +400,7 @@ def test_invariant_guards_on_scientific_contracts() -> None:
 
 
 def _validate_against_schema_node(value: Any, node: dict[str, Any], defs: dict[str, Any]) -> None:
-    """Lightweight recursive validator for the subset of JSON Schema Draft 2020-12 used."""
+    """Lightweight recursive validator for the JSON Schema subset used."""
     if "$ref" in node:
         ref_name = node["$ref"].split("/")[-1]
         _validate_against_schema_node(value, defs[ref_name], defs)
@@ -458,7 +458,7 @@ def _validate_against_schema_node(value: Any, node: dict[str, Any], defs: dict[s
 def test_json_schema_structure_and_report_conformance() -> None:
     """get_audit_report_json_schema() is valid JSON and validates AuditReport payloads."""
     schema = get_audit_report_json_schema()
-    # Schema itself must serialize cleanly as strict RFC-8259 JSON
+    # Schema itself must serialize cleanly as strict JSON
     dumped = json.dumps(schema, allow_nan=False)
     assert SCHEMA_VERSION in dumped
     assert schema["$schema"] == "https://json-schema.org/draft/2020-12/schema"
@@ -472,7 +472,7 @@ def test_json_schema_structure_and_report_conformance() -> None:
     _validate_against_schema_node(minimal_payload, schema, schema["$defs"])
 
 
-def test_cli_parser_exposes_all_stage0_subcommands() -> None:
+def test_cli_parser_exposes_all_subcommands() -> None:
     """CLI parser exposes all five documented subcommands and --strict/--out options."""
     parser = build_parser()
     for argv in (

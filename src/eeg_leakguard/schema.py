@@ -2,8 +2,8 @@
 
 This module defines the data contracts shared across all ``eeg-leakguard`` audit
 modules and the CLI. It uses only the Python standard library and ``numpy``,
-enforces strict RFC-8259 JSON serialization (never emitting ``NaN`` or
-``Infinity`` tokens), and provides deterministic SHA-256 input fingerprinting.
+enforces strict JSON serialization (never emitting ``NaN`` or ``Infinity``
+tokens), and provides deterministic SHA-256 input fingerprinting.
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ import numpy as np
 from numpy.typing import ArrayLike
 
 SCHEMA_VERSION: str = "1.0.0"
-PACKAGE_VERSION: str = "0.2.0"
+PACKAGE_VERSION: str = "0.2.1"
 
 _VALID_FINDING_CATEGORIES: frozenset[str] = frozenset(
     {"leakage", "quality", "validation", "runtime", "info"}
@@ -67,12 +67,12 @@ def utc_now_iso() -> str:
 
 
 def _reject_non_finite_constant(token: str) -> Any:
-    """Reject non-RFC-8259 JSON constants (``NaN``, ``Infinity``, ``-Infinity``)."""
-    raise ValueError(f"Non-RFC-8259 JSON token encountered while parsing: {token!r}")
+    """Reject non-standard JSON constants (``NaN``, ``Infinity``, ``-Infinity``)."""
+    raise ValueError(f"Non-standard JSON token encountered while parsing: {token!r}")
 
 
 def sanitize_for_json(value: Any, *, strict_finite: bool = False) -> Any:
-    """Recursively convert Python/NumPy objects into RFC-8259 JSON-safe values.
+    """Recursively convert Python/NumPy objects into strict JSON-safe values.
 
     Parameters
     ----------
@@ -141,6 +141,15 @@ def _as_optional_float(value: Any, *, field_name: str) -> float | None:
     except (TypeError, ValueError) as exc:
         raise ValueError(f"Field {field_name!r} must be numeric or None, got {value!r}.") from exc
     return fval if math.isfinite(fval) else None
+
+
+def _as_bool(value: Any, *, field_name: str) -> bool:
+    """Validate a strict boolean field (rejecting strings such as ``'false'`` or ints)."""
+    if not isinstance(value, (bool, np.bool_)):
+        raise ValueError(
+            f"Field {field_name!r} must be a boolean, got {type(value).__name__} ({value!r})."
+        )
+    return bool(value)
 
 
 def _as_int(value: Any, *, field_name: str) -> int:
@@ -726,6 +735,11 @@ class TemperatureScalingResult:
     test_nll_after: float | None = None
     test_brier_before: float | None = None
     test_brier_after: float | None = None
+    test_subject_macro_nll_before: float | None = None
+    test_subject_macro_nll_after: float | None = None
+    test_subject_macro_brier_before: float | None = None
+    test_subject_macro_brier_after: float | None = None
+    test_subject_level_after: dict[str, Any] | None = None
     converged: bool = True
 
     def __post_init__(self) -> None:
@@ -751,6 +765,11 @@ class TemperatureScalingResult:
                 "test_nll_after": self.test_nll_after,
                 "test_brier_before": self.test_brier_before,
                 "test_brier_after": self.test_brier_after,
+                "test_subject_macro_nll_before": self.test_subject_macro_nll_before,
+                "test_subject_macro_nll_after": self.test_subject_macro_nll_after,
+                "test_subject_macro_brier_before": self.test_subject_macro_brier_before,
+                "test_subject_macro_brier_after": self.test_subject_macro_brier_after,
+                "test_subject_level_after": self.test_subject_level_after,
                 "converged": self.converged,
             },
             strict_finite=not sanitize_non_finite,
@@ -767,6 +786,12 @@ class TemperatureScalingResult:
             raise ValueError(
                 f"Temperature must be a positive finite float, got {d.get('temperature')!r}."
             )
+        raw_tsla = d.get("test_subject_level_after")
+        tsla = (
+            None
+            if raw_tsla is None
+            else dict(_require_mapping(raw_tsla, cls_name="test_subject_level_after"))
+        )
         return cls(
             fit_split=str(d.get("fit_split", "val")),
             temperature=temp,
@@ -792,7 +817,24 @@ class TemperatureScalingResult:
             test_brier_after=_as_optional_float(
                 d.get("test_brier_after"), field_name="test_brier_after"
             ),
-            converged=bool(d.get("converged", True)),
+            test_subject_macro_nll_before=_as_optional_float(
+                d.get("test_subject_macro_nll_before"), field_name="test_subject_macro_nll_before"
+            ),
+            test_subject_macro_nll_after=_as_optional_float(
+                d.get("test_subject_macro_nll_after"), field_name="test_subject_macro_nll_after"
+            ),
+            test_subject_macro_brier_before=_as_optional_float(
+                d.get("test_subject_macro_brier_before"),
+                field_name="test_subject_macro_brier_before",
+            ),
+            test_subject_macro_brier_after=_as_optional_float(
+                d.get("test_subject_macro_brier_after"),
+                field_name="test_subject_macro_brier_after",
+            ),
+            test_subject_level_after=tsla,
+            converged=_as_bool(d["converged"], field_name="converged")
+            if "converged" in d
+            else True,
         )
 
 
@@ -817,6 +859,7 @@ class CalibrationAuditResult:
     reliability_bins: list[dict[str, Any]] = field(default_factory=list)
     per_subject_ece: dict[str, dict[str, Any]] = field(default_factory=dict)
     temperature_scaling: TemperatureScalingResult | None = None
+    subject_level_summary: dict[str, Any] | None = None
     findings: list[Finding] = field(default_factory=list)
     summary: dict[str, Any] = field(default_factory=dict)
 
@@ -846,6 +889,7 @@ class CalibrationAuditResult:
                 "temperature_scaling": None
                 if self.temperature_scaling is None
                 else self.temperature_scaling.to_dict(sanitize_non_finite=sanitize_non_finite),
+                "subject_level_summary": self.subject_level_summary,
                 "findings": [
                     f.to_dict(sanitize_non_finite=sanitize_non_finite) for f in self.findings
                 ],
@@ -860,6 +904,12 @@ class CalibrationAuditResult:
         d = _require_mapping(data, cls_name=cls.__name__)
         raw_ts = d.get("temperature_scaling")
         ts = None if raw_ts is None else TemperatureScalingResult.from_dict(raw_ts)
+        raw_sls = d.get("subject_level_summary")
+        sls = (
+            None
+            if raw_sls is None
+            else dict(_require_mapping(raw_sls, cls_name="subject_level_summary"))
+        )
         return cls(
             status=_parse_enum(
                 _require_key(d, "status", cls_name=cls.__name__),
@@ -896,6 +946,7 @@ class CalibrationAuditResult:
             reliability_bins=[dict(b) for b in d.get("reliability_bins", [])],
             per_subject_ece={str(k): dict(v) for k, v in d.get("per_subject_ece", {}).items()},
             temperature_scaling=ts,
+            subject_level_summary=sls,
             findings=[Finding.from_dict(f) for f in d.get("findings", [])],
             summary=dict(d.get("summary", {})),
         )
@@ -1363,7 +1414,7 @@ class AuditReport:
         sort_keys: bool = False,
         strict_finite: bool = False,
     ) -> str:
-        """Serialize the report to a strictly RFC-8259-compliant JSON string.
+        """Serialize the report to a strict JSON string (no ``NaN``/``Infinity``).
 
         Always uses ``allow_nan=False`` so ``NaN`` and ``Infinity`` tokens can
         never appear in the output.
@@ -1381,7 +1432,7 @@ class AuditReport:
         Returns
         -------
         str
-            Strict RFC-8259 JSON text.
+            Strict JSON text.
         """
         payload = self.to_dict(sanitize_non_finite=not strict_finite)
         return json.dumps(
@@ -1400,7 +1451,7 @@ class AuditReport:
         sort_keys: bool = False,
         strict_finite: bool = False,
     ) -> Path:
-        """Write the report to disk as UTF-8 encoded RFC-8259 JSON."""
+        """Write the report to disk as UTF-8 encoded strict JSON."""
         out_path = Path(path)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(
@@ -1447,7 +1498,7 @@ class AuditReport:
 
     @classmethod
     def from_json(cls, payload: str) -> AuditReport:
-        """Parse an RFC-8259 JSON string into an :class:`AuditReport`.
+        """Parse a strict JSON string into an :class:`AuditReport`.
 
         Rejects non-standard ``NaN``, ``Infinity``, and ``-Infinity`` tokens.
         """
@@ -1462,7 +1513,7 @@ class AuditReport:
 
 
 def get_audit_report_json_schema() -> dict[str, Any]:
-    """Return the JSON Schema (Draft 2020-12) specification for :class:`AuditReport`.
+    """Return the JSON Schema specification for :class:`AuditReport`.
 
     Returns
     -------
@@ -1476,7 +1527,9 @@ def get_audit_report_json_schema() -> dict[str, Any]:
 
     return {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "$id": f"https://github.com/Llydo1/eeg-leakguard/schemas/audit_report/{SCHEMA_VERSION}.json",
+        "$id": (
+            f"https://github.com/Llydo1/eeg-leakguard/schemas/audit_report/{SCHEMA_VERSION}.json"
+        ),
         "title": "eeg-leakguard AuditReport",
         "description": "Versioned JSON report emitted by eeg-leakguard biosignal ML audits.",
         "type": "object",
@@ -1678,6 +1731,11 @@ def get_audit_report_json_schema() -> dict[str, Any]:
                     "test_nll_after": nullable_number,
                     "test_brier_before": nullable_number,
                     "test_brier_after": nullable_number,
+                    "test_subject_macro_nll_before": nullable_number,
+                    "test_subject_macro_nll_after": nullable_number,
+                    "test_subject_macro_brier_before": nullable_number,
+                    "test_subject_macro_brier_after": nullable_number,
+                    "test_subject_level_after": {"type": ["object", "null"]},
                     "converged": {"type": "boolean"},
                 },
             },
@@ -1728,6 +1786,7 @@ def get_audit_report_json_schema() -> dict[str, Any]:
                     "temperature_scaling": {
                         "anyOf": [{"$ref": "#/$defs/TemperatureScalingResult"}, {"type": "null"}]
                     },
+                    "subject_level_summary": {"type": ["object", "null"]},
                     "findings": {"type": "array", "items": {"$ref": "#/$defs/Finding"}},
                     "summary": {"type": "object"},
                 },

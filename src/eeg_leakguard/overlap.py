@@ -17,136 +17,38 @@ from typing import Any, Literal
 import numpy as np
 from numpy.typing import ArrayLike
 
-from eeg_leakguard.schema import AuditStatus, Finding, OverlapAuditResult, Severity
-
-_STANDARD_SPLIT_PRIORITY: dict[str, int] = {
-    "train": 0,
-    "val": 1,
-    "validation": 2,
-    "dev": 3,
-    "test": 4,
-}
-_GAP_TOL: float = 1e-12
-
-
-def _gap_meets_threshold(gap: float, threshold: float, t_a: float, t_b: float) -> bool:
-    """Return True if ``gap`` meets ``threshold`` with relative FP tolerance.
-
-    Applies ``tol = 1e-12 * max(threshold, |t_a|, |t_b|)`` only when ``gap > 0.0``
-    so exact ties (``gap == 0.0``) remain flagged even for subnormal thresholds.
-    """
-    if gap >= threshold:
-        return True
-    if gap <= 0.0:
-        return False
-    tol = _GAP_TOL * max(threshold, abs(t_a), abs(t_b))
-    return gap + tol >= threshold
-
-
-def _split_sort_key(split_name: str) -> tuple[int, str]:
-    """Return a deterministic canonical sort key for split names."""
-    return (_STANDARD_SPLIT_PRIORITY.get(split_name, 5), split_name)
+from eeg_leakguard._validation import (
+    gap_meets_threshold as _gap_meets_threshold,
+)
+from eeg_leakguard._validation import (
+    resolve_module_status as _resolve_module_status,
+)
+from eeg_leakguard._validation import (
+    split_sort_key as _split_sort_key,
+)
+from eeg_leakguard._validation import (
+    validate_1d_categorical as _validate_1d_categorical,
+)
+from eeg_leakguard._validation import (
+    validate_1d_finite_float as _validate_1d_finite_float,
+)
+from eeg_leakguard._validation import (
+    validate_finite_float as _validate_finite_float,
+)
+from eeg_leakguard._validation import (
+    validate_positive_int as _validate_int_bound,
+)
+from eeg_leakguard.schema import Finding, OverlapAuditResult, Severity
 
 
 def _validate_non_negative_float(value: Any, *, name: str) -> float:
     """Validate a finite non-negative float (rejecting booleans)."""
-    if isinstance(value, (bool, np.bool_)):
-        raise ValueError(f"{name} must be a non-negative finite float, got bool.")
-    try:
-        fval = float(value)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"{name} must be a non-negative finite float, got {value!r}.") from exc
-    if not math.isfinite(fval) or fval < 0.0:
-        raise ValueError(f"{name} must be non-negative and finite, got {value!r}.")
-    return 0.0 if fval == 0.0 else fval
-
-
-def _validate_int_bound(value: Any, *, name: str, minimum: int) -> int:
-    """Validate an integer parameter >= ``minimum`` (rejecting booleans)."""
-    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
-        raise ValueError(f"{name} must be an integer >= {minimum}, got {type(value).__name__}.")
-    ival = int(value)
-    if ival < minimum:
-        raise ValueError(f"{name} must be >= {minimum}, got {ival}.")
-    return ival
+    return _validate_finite_float(value, name=name, minimum=0.0)
 
 
 def _validate_threshold(value: Any) -> float:
     """Validate near-duplicate similarity threshold in ``[-1.0, 1.0]``."""
-    if isinstance(value, (bool, np.bool_)):
-        raise ValueError("threshold must be a finite float in [-1.0, 1.0], got bool.")
-    try:
-        fval = float(value)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(
-            f"threshold must be a finite float in [-1.0, 1.0], got {value!r}."
-        ) from exc
-    if not math.isfinite(fval) or fval < -1.0 or fval > 1.0:
-        raise ValueError(f"threshold must be in [-1.0, 1.0], got {value!r}.")
-    return fval
-
-
-def _validate_1d_categorical(
-    arr: ArrayLike,
-    *,
-    name: str,
-    expected_len: int | None = None,
-) -> list[str]:
-    """Validate a 1D non-empty categorical identifier array and normalize to strings."""
-    np_arr = np.asarray(arr)
-    if np_arr.ndim != 1:
-        raise ValueError(f"{name} must be a 1D array, got {np_arr.ndim}D.")
-    if np_arr.size == 0:
-        raise ValueError(f"{name} must not be empty.")
-    if expected_len is not None and np_arr.shape[0] != expected_len:
-        raise ValueError(
-            f"{name} length ({np_arr.shape[0]}) does not match expected length ({expected_len})."
-        )
-    if np_arr.dtype.kind == "c":
-        raise ValueError(f"{name} cannot contain complex values.")
-    if np_arr.dtype.kind == "f" and not np.all(np.isfinite(np_arr)):
-        raise ValueError(f"{name} must not contain NaN or Inf values.")
-    if np_arr.dtype.kind == "O":
-        out: list[str] = []
-        for item in np_arr.tolist():
-            if item is None:
-                raise ValueError(f"{name} must not contain None values.")
-            if isinstance(item, (float, np.floating)) and not math.isfinite(float(item)):
-                raise ValueError(f"{name} must not contain NaN or Inf values.")
-            out.append(str(item))
-        return out
-    return [str(x) for x in np_arr.tolist()]
-
-
-def _validate_1d_finite_float(
-    arr: ArrayLike,
-    *,
-    name: str,
-    expected_len: int | None = None,
-) -> np.ndarray:
-    """Validate a 1D non-empty finite real numeric array and return ``float64``."""
-    raw = np.asarray(arr)
-    if raw.ndim != 1:
-        raise ValueError(f"{name} must be a 1D array, got {raw.ndim}D.")
-    if raw.size == 0:
-        raise ValueError(f"{name} must not be empty.")
-    if expected_len is not None and raw.shape[0] != expected_len:
-        raise ValueError(
-            f"{name} length ({raw.shape[0]}) does not match expected length ({expected_len})."
-        )
-    if raw.dtype.kind in ("b", "c"):
-        raise ValueError(f"{name} must be a real numeric array, got dtype {raw.dtype}.")
-    if raw.dtype.kind == "O":
-        for item in raw.tolist():
-            if item is None or isinstance(item, (bool, np.bool_)):
-                raise ValueError(f"{name} must contain only finite real numbers.")
-    try:
-        out = raw.astype(np.float64, copy=False)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"{name} must be convertible to float64.") from exc
-    if not np.all(np.isfinite(out)):
-        raise ValueError(f"{name} must contain only finite values (no NaN or Inf).")
-    return out
+    return _validate_finite_float(value, name="threshold", minimum=-1.0, maximum=1.0)
 
 
 def _validate_intervals(
@@ -236,15 +138,6 @@ def _validate_1d_label_sequence(
             if isinstance(item, (float, np.floating)) and not math.isfinite(float(item)):
                 raise ValueError(f"{name} must not contain NaN or Inf values.")
     return items
-
-
-def _resolve_module_status(findings: Sequence[Finding]) -> AuditStatus:
-    """Resolve module-level AuditStatus from its findings."""
-    if any(f.severity == Severity.ERROR for f in findings):
-        return AuditStatus.FAIL
-    if any(f.severity == Severity.WARNING for f in findings):
-        return AuditStatus.WARN
-    return AuditStatus.PASS
 
 
 def _group_and_sort_intervals(

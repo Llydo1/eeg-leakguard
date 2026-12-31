@@ -1,23 +1,4 @@
-"""Regression tests for numerical, calibration, overlap, CLI, and schema hardening.
-
-Covers:
-1. Scale-invariant Ledoit-Wolf Mahalanobis (1e-9, 1e-6, 1.0, 1e6, 1e100) +
-   ridge scale-mismatch warning + 1e300 norm overflow safety + kNN query
-   zero-norm warning & exact-match detection.
-2. Calibration single-class dataset detection with subjects, per-subject
-   Brier/NLL & macro proper scoring rules, small-sample ECE bias guard,
-   val_subjects leakage detection, and exact log-softmax NLL unification.
-3. Overlap exact-boundary guard-band sweep performance (N=2000, V=0,
-   guard_band=1.0 in < 0.25s), min_non_overlapping_gap_observed tracking, and
-   1e300 near-duplicate norm overflow safety.
-4. Splits causal order enforcement, floating-point tolerance on temporal gaps
-   (0.1/0.3 with min_temporal_gap=0.2), and CV intra-fold duplicate index check.
-5. Schema strict=True category routing, OverlapAuditResult.from_dict rejecting
-   max_overlap_duration=None, AuditReport.format_summary(text/markdown).
-6. CLI TSV loading, strict boolean config parsing, argparse bad-flag exit code 4,
-   --format text/markdown & --summary, missing CLI flags, and
-   python -m eeg_leakguard --version.
-"""
+"""Regression tests for numerical stability, calibration guards, overlap, CLI, and schema."""
 
 from __future__ import annotations
 
@@ -33,7 +14,11 @@ import pytest
 
 import eeg_leakguard
 from eeg_leakguard import cli
-from eeg_leakguard.calibration import audit_calibration, compute_subject_ece
+from eeg_leakguard.calibration import (
+    audit_calibration,
+    compute_subject_ece,
+    compute_subject_level_calibration,
+)
 from eeg_leakguard.ood import KNNScorer, MahalanobisScorer, audit_ood
 from eeg_leakguard.overlap import audit_near_duplicates, audit_window_overlap
 from eeg_leakguard.schema import (
@@ -45,12 +30,10 @@ from eeg_leakguard.schema import (
     OverlapAuditResult,
     Severity,
     SplitAuditResult,
+    TemperatureScalingResult,
+    get_audit_report_json_schema,
 )
 from eeg_leakguard.splits import audit_cv_splits, audit_splits
-
-# ---------------------------------------------------------------------------
-# 1. OOD: Scale-invariant Mahalanobis, overflow safety, kNN diagnostics
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("scale", [1e-9, 1e-6, 1.0, 1e6, 1e100])
@@ -122,9 +105,106 @@ def test_mahalanobis_ridge_scale_mismatch_warning_on_volt_scale() -> None:
     assert res.status == AuditStatus.WARN
 
 
+def test_mahalanobis_ridge_overflow_safe_at_1e155() -> None:
+    """Ridge Mahalanobis scales residuals before R^T R at 1e155 without overflow or NaN."""
+    rng = np.random.default_rng(101)
+    X_tr = rng.normal(0.0, 1.0, size=(40, 10))
+    X_id = rng.normal(0.0, 1.0, size=(15, 10))
+    X_ood = rng.normal(5.0, 1.0, size=(15, 10))
+
+    scale = 1e155
+    scorer = MahalanobisScorer(covariance_method="ridge", ridge_eps=1e-4).fit(X_tr * scale)
+    s_id = scorer.score(X_id * scale)
+    s_ood = scorer.score(X_ood * scale)
+    assert np.all(np.isfinite(s_id))
+    assert np.all(np.isfinite(s_ood))
+    assert scorer.covariance_ is None
+    assert any(w["code"] == "OOD_MAHALANOBIS_COV_OVERFLOW" for w in scorer.warnings_)
+
+    res = audit_ood(
+        method="mahalanobis",
+        X_train=X_tr * scale,
+        X_id_test=X_id * scale,
+        X_ood_test=X_ood * scale,
+        covariance_method="ridge",
+        ridge_eps=1e-4,
+    )
+    assert res.auroc == pytest.approx(1.0, abs=1e-12)
+
+    # Also verify rank-deficient p > n at 1e155 falls back cleanly with finite scores
+    X_tr_wide = rng.normal(0.0, 1.0, size=(12, 20)) * scale
+    wide_scorer = MahalanobisScorer(covariance_method="ridge", ridge_eps=1e-4).fit(X_tr_wide)
+    s_wide = wide_scorer.score(rng.normal(0.0, 1.0, size=(6, 20)) * scale)
+    assert np.all(np.isfinite(s_wide))
+
+
+def test_exact_1nn_dc_offset_no_false_positive() -> None:
+    """Large DC offset (1e16 + signal) does not trigger false 1-NN exact-match warnings."""
+    offset = 1e16
+    X_tr = offset + np.array([[0.0, 2.0], [4.0, 6.0], [8.0, 10.0], [12.0, 14.0]])
+    X_id = offset + np.array([[16.0, 18.0], [20.0, 22.0], [24.0, 26.0], [28.0, 30.0]])
+    X_ood = offset + np.array([[100.0, 102.0], [104.0, 106.0]])
+
+    res = audit_ood(
+        method="knn",
+        X_train=X_tr,
+        X_id_test=X_id,
+        X_ood_test=X_ood,
+        k=1,
+        knn_metric="l2",
+        knn_normalize=False,
+    )
+    assert not any(f.code == "OOD_TRAIN_TEST_EXACT_MATCH" for f in res.findings)
+
+
+def test_ood_exact_match_skipped_and_pseudoreplication_warning() -> None:
+    """Emit INFO when 1-NN exact check exceeds 2M pairs and WARNING on low unique groups."""
+    rng = np.random.default_rng(77)
+    X_tr_big = rng.normal(0.0, 1.0, size=(1500, 2))
+    X_id_big = rng.normal(0.0, 1.0, size=(1500, 2))
+    X_ood_big = rng.normal(4.0, 1.0, size=(20, 2))
+    res_skip = audit_ood(
+        method="mahalanobis",
+        X_train=X_tr_big,
+        X_id_test=X_id_big,
+        X_ood_test=X_ood_big,
+    )
+    skip_findings = [f for f in res_skip.findings if f.code == "OOD_EXACT_MATCH_SKIPPED"]
+    assert len(skip_findings) == 1
+    assert skip_findings[0].severity == Severity.INFO
+    assert skip_findings[0].category == "info"
+
+    # Pseudoreplication: 100 epochs > p=24, but only 8 unique subjects < p=24
+    X_tr = rng.normal(0.0, 1.0, size=(100, 24))
+    X_id = rng.normal(0.0, 1.0, size=(20, 24))
+    X_ood = rng.normal(3.0, 1.0, size=(20, 24))
+    few_groups = np.repeat([f"sub-{i}" for i in range(8)], [13, 13, 13, 13, 12, 12, 12, 12])
+    res_pseudo = audit_ood(
+        method="mahalanobis",
+        X_train=X_tr,
+        X_id_test=X_id,
+        X_ood_test=X_ood,
+        id_train_groups=few_groups,
+    )
+    pseudo = [f for f in res_pseudo.findings if f.code == "OOD_PSEUDOREPLICATION_LOW_EFFECTIVE_N"]
+    assert len(pseudo) == 1
+    assert pseudo[0].severity == Severity.WARNING
+    assert res_pseudo.summary["n_unique_train_groups"] == 8
+
+    # Enough unique subjects (>= p) should not warn
+    many_groups = np.array([f"sub-{i % 30}" for i in range(100)])
+    res_ok = audit_ood(
+        method="mahalanobis",
+        X_train=X_tr,
+        X_id_test=X_id,
+        X_ood_test=X_ood,
+        id_train_groups=many_groups,
+    )
+    assert not any(f.code == "OOD_PSEUDOREPLICATION_LOW_EFFECTIVE_N" for f in res_ok.findings)
+
+
 def test_knn_norm_overflow_1e300_query_zero_warning_and_exact_match() -> None:
     """KNNScorer handles 1e300 without overflow, warns on query zeros, and flags exact matches."""
-    # 1. 1e300 magnitude must not overflow L2/cosine normalization
     X_tr = np.array([[1e300, 0.0], [0.99e300, 0.01e300], [1e300, 0.02e300]])
     X_id = np.array([[1e300, 0.01e300]])
     X_ood = np.array([[-1e300, 0.0]])
@@ -140,13 +220,11 @@ def test_knn_norm_overflow_1e300_query_zero_warning_and_exact_match() -> None:
     assert np.isfinite(res.id_score_stats["mean"])
     assert np.isfinite(res.ood_score_stats["mean"])
 
-    # 2. Standalone KNNScorer.score() records OOD_KNN_ZERO_NORM_VECTORS for query zeros
     scorer = KNNScorer(k=1, metric="cosine").fit(np.array([[1.0, 0.0], [0.0, 1.0]]))
     scores = scorer.score(np.array([[0.0, 0.0], [1.0, 0.0]]))
     assert np.all(np.isfinite(scores))
     assert any(w["code"] == "OOD_KNN_ZERO_NORM_VECTORS" for w in scorer.warnings_)
 
-    # 3. Exact train-test match >= 50% emits OOD_TRAIN_TEST_EXACT_MATCH warning
     rng = np.random.default_rng(11)
     X_ref = rng.normal(0.0, 1.0, size=(20, 4))
     res_dup = audit_ood(
@@ -161,11 +239,6 @@ def test_knn_norm_overflow_1e300_query_zero_warning_and_exact_match() -> None:
     assert len(dup_findings) == 1
     assert dup_findings[0].severity == Severity.WARNING
     assert dup_findings[0].category == "quality"
-
-
-# ---------------------------------------------------------------------------
-# 2. Calibration: single-class w/ subjects, small-sample bias, val_subjects, NLL
-# ---------------------------------------------------------------------------
 
 
 def test_calibration_single_class_with_subjects_and_macro_proper_scores() -> None:
@@ -184,8 +257,68 @@ def test_calibration_single_class_with_subjects_and_macro_proper_scores() -> Non
     codes = {f.code: f.severity for f in res.findings}
     assert codes["CALIBRATION_SINGLE_CLASS_DATASET"] == Severity.INFO
     assert codes["CALIBRATION_SMALL_SAMPLE_BIAS"] == Severity.INFO
+    assert codes["CALIBRATION_SMALL_POOLED_SAMPLE_BIAS"] == Severity.INFO
+    assert codes["CALIBRATION_SINGLE_CLASS_SUBJECT"] == Severity.WARNING
+    assert "CALIBRATION_POOLED_MACRO_DIVERGENCE" not in codes
     assert res.summary["subject_macro_brier"] == pytest.approx(sub_res["subject_macro_brier"])
     assert res.summary["subject_macro_nll"] == pytest.approx(sub_res["subject_macro_nll"])
+
+
+def test_calibration_single_class_cohort_suppresses_divergence_and_computes_cox() -> None:
+    """100% single-class subjects escalate warning, suppress divergence, and attach Cox stats."""
+    rng = np.random.default_rng(55)
+    # 20 subjects, 10 epochs each, single diagnosis per subject (10 class 0, 10 class 1)
+    subj_labels = np.array([0] * 10 + [1] * 10, dtype=np.int64)
+    subjects = np.repeat([f"sub-{i:02d}" for i in range(20)], 10)
+    y = np.repeat(subj_labels, 10)
+    base = np.where(y[:, None] == 1, np.array([-1.5, 1.5]), np.array([1.5, -1.5]))
+    logits = base + rng.normal(0.0, 0.8, size=(200, 2))
+    val_logits = rng.normal(0.0, 1.5, size=(60, 2))
+    val_y = rng.integers(0, 2, size=60)
+
+    res = audit_calibration(
+        y,
+        logits=logits,
+        subjects=subjects,
+        val_logits=val_logits,
+        val_y_true=val_y,
+        n_bins=10,
+        max_pooled_macro_gap=0.01,
+    )
+    codes = {f.code: f.severity for f in res.findings}
+    assert codes["CALIBRATION_SINGLE_CLASS_SUBJECT"] == Severity.WARNING
+    assert "CALIBRATION_POOLED_MACRO_DIVERGENCE" not in codes
+    assert res.summary["divergence_suppressed_single_class"] is True
+    assert res.summary["gap_flagged"] is False
+    assert res.subject_level_summary is not None
+    assert res.subject_level_summary["n_subjects"] == 20
+    assert res.subject_level_summary["calibration_method"] == "cox_binary_logistic"
+    assert res.subject_level_summary["calibration_intercept"] is not None
+    assert res.subject_level_summary["calibration_slope"] is not None
+
+    # TemperatureScalingResult stores per-subject macro NLL & Brier before/after
+    ts = res.temperature_scaling
+    assert ts is not None
+    assert ts.test_subject_macro_nll_before is not None
+    assert ts.test_subject_macro_nll_after is not None
+    assert ts.test_subject_macro_brier_before is not None
+    assert ts.test_subject_macro_brier_after is not None
+    assert ts.test_subject_macro_nll_before == pytest.approx(res.summary["subject_macro_nll"])
+    assert ts.test_subject_macro_brier_before == pytest.approx(res.summary["subject_macro_brier"])
+
+    # Direct call for 3-class single-label cohort
+    y3 = np.repeat(np.array([0, 1, 2, 0, 1, 2, 0, 1, 2]), 5)
+    s3 = np.repeat([f"p-{i}" for i in range(9)], 5)
+    z3 = np.eye(3)[y3] * 2.0 + rng.normal(0.0, 1.0, size=(45, 3))
+    slc3 = compute_subject_level_calibration(z3, y3, s3)
+    assert slc3["n_subjects"] == 9
+    assert slc3["n_classes"] == 3
+    assert 0.0 <= slc3["subject_accuracy"] <= 1.0
+    assert 0.0 <= slc3["subject_balanced_accuracy"] <= 1.0
+
+    # Multi-label subject rejected by compute_subject_level_calibration
+    with pytest.raises(ValueError, match="one label per subject"):
+        compute_subject_level_calibration(z3[:4], np.array([0, 1, 0, 0]), ["s0", "s0", "s1", "s1"])
 
 
 def test_calibration_small_sample_bias_warning_when_gap_exceeded() -> None:
@@ -232,7 +365,6 @@ def test_calibration_val_subjects_leakage_and_logits_nll_exactness() -> None:
     assert leak_findings[0].category == "leakage"
     assert AuditReport(calibration=res_leak).finalize().exit_code == ExitCode.LEAKAGE_DETECTED
 
-    # Exact log-softmax NLL matches temperature_scaling.test_nll_before even on extreme logits
     extreme_logits = np.array([[100.0, 0.0], [0.0, 100.0]])
     extreme_y = np.array([1, 0], dtype=np.int64)
     res_nll = audit_calibration(
@@ -244,11 +376,6 @@ def test_calibration_val_subjects_leakage_and_logits_nll_exactness() -> None:
     assert res_nll.nll == pytest.approx(100.0, abs=1e-9)
     assert res_nll.temperature_scaling is not None
     assert res_nll.temperature_scaling.test_nll_before == pytest.approx(res_nll.nll, abs=1e-12)
-
-
-# ---------------------------------------------------------------------------
-# 3. Overlap: speed at N=2000 exact boundary, non-overlapping gap, 1e300 norm
-# ---------------------------------------------------------------------------
 
 
 def test_overlap_n2000_exact_boundary_speed_and_exactness() -> None:
@@ -305,14 +432,8 @@ def test_near_duplicates_overflow_safe_at_1e300() -> None:
         assert np.isfinite(res.max_cross_split_similarity)
 
 
-# ---------------------------------------------------------------------------
-# 4. Splits: causal order, float tolerance, CV duplicate indices
-# ---------------------------------------------------------------------------
-
-
 def test_splits_causal_order_and_float_tolerance() -> None:
     """audit_splits enforces causal ordering and tolerates 0.3 - 0.1 == 0.19999999999999998."""
-    # Float tolerance: 0.1 and 0.3 with min_temporal_gap=0.2 must pass cleanly
     res_tol = audit_splits(
         ["train", "test"],
         timestamps=[0.1, 0.3],
@@ -321,7 +442,6 @@ def test_splits_causal_order_and_float_tolerance() -> None:
     assert res_tol.status == AuditStatus.PASS
     assert res_tol.summary["total_temporal_gap_violations"] == 0
 
-    # Causal order clean
     res_clean = audit_splits(
         ["train", "train", "val", "test"],
         subjects=["s1", "s1", "s1", "s1"],
@@ -332,7 +452,6 @@ def test_splits_causal_order_and_float_tolerance() -> None:
     )
     assert not any(f.code == "SPLIT_CAUSAL_ORDER_VIOLATION" for f in res_clean.findings)
 
-    # Causal order violation (test timestamp before train)
     res_bad = audit_splits(
         ["train", "val", "test"],
         subjects=["s1", "s1", "s1"],
@@ -361,13 +480,8 @@ def test_cv_splits_detects_intra_fold_duplicate_indices() -> None:
     assert dup_findings[0].details["val_duplicates"] == 1
 
 
-# ---------------------------------------------------------------------------
-# 5. Schema: strict routing by category, max_overlap_duration=None, format_summary
-# ---------------------------------------------------------------------------
-
-
-def test_schema_strict_routes_by_category_and_rejects_none_max_overlap() -> None:
-    """strict=True routes quality warnings in splits to exit 3; None max_overlap raises."""
+def test_schema_strict_routes_by_category_and_rejects_bad_types() -> None:
+    """strict=True routes quality warnings to exit 3; rejects None max_overlap and string bool."""
     rep_qual = AuditReport(
         splits=SplitAuditResult(
             status=AuditStatus.WARN,
@@ -391,6 +505,9 @@ def test_schema_strict_routes_by_category_and_rejects_none_max_overlap() -> None
             {"status": "pass", "n_windows": 2, "max_overlap_duration": None}
         )
 
+    with pytest.raises(ValueError, match="boolean"):
+        TemperatureScalingResult.from_dict({"temperature": 1.0, "converged": "false"})
+
     txt = rep_qual.format_summary("text")
     md = rep_qual.format_summary("markdown")
     assert "SPLIT_SINGLE_CLASS" in txt
@@ -400,17 +517,11 @@ def test_schema_strict_routes_by_category_and_rejects_none_max_overlap() -> None
         rep_qual.format_summary("html")  # type: ignore[arg-type]
 
 
-# ---------------------------------------------------------------------------
-# 6. CLI: TSV, strict bool, argparse exit 4, --format/--summary, new flags, __main__
-# ---------------------------------------------------------------------------
-
-
 def test_cli_tsv_strict_bool_argparse_exit4_formats_and_main(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """CLI handles TSV, strict bools, argparse exit 4, and summary formats."""
-    # 1. TSV BIDS-style loading + --format markdown + --out JSON + --summary
     tsv_path = tmp_path / "participants.tsv"
     tsv_path.write_text(
         "split\tsubject\tsession\tblock\ttimestamp\tlabel\n"
@@ -442,7 +553,6 @@ def test_cli_tsv_strict_bool_argparse_exit4_formats_and_main(
     saved = AuditReport.read_json(out_json)
     assert saved.exit_code == ExitCode.OK
 
-    # 2. Loose string boolean "false" in JSON config rejected with exit 4
     bad_cfg = tmp_path / "bad_bool.json"
     bad_cfg.write_text(
         json.dumps({"splits": {"input": tsv_path.name, "allow_subject_overlap": "false"}}),
@@ -453,18 +563,15 @@ def test_cli_tsv_strict_bool_argparse_exit4_formats_and_main(
     rep_bool = AuditReport.from_json(capsys.readouterr().out)
     assert "boolean" in rep_bool.findings[0].message.lower()
 
-    # 3. Unknown CLI flag returns ExitCode.INPUT_VALIDATION_ERROR (4), not argparse's 2
     rc_bad_flag = cli.main(["audit-splits", "--nonexistent-flag"])
     assert rc_bad_flag == int(ExitCode.INPUT_VALIDATION_ERROR)
     rep_flag = AuditReport.from_json(capsys.readouterr().out)
     assert rep_flag.exit_code == ExitCode.INPUT_VALIDATION_ERROR
 
-    # 4. --format text without --out prints plain-text summary
     rc_txt = cli.main(["audit-splits", "--input", str(tsv_path), "--format", "text"])
     assert rc_txt == int(ExitCode.OK)
     assert "eeg-leakguard Audit Report: PASS" in capsys.readouterr().out
 
-    # 5. Calibration --min-samples-per-subject & OOD --no-knn-normalize flags work
     cal_npz = tmp_path / "cal.npz"
     np.savez(
         cal_npz,
@@ -500,7 +607,35 @@ def test_cli_tsv_strict_bool_argparse_exit4_formats_and_main(
     assert rc_ood == int(ExitCode.OK)
     capsys.readouterr()
 
-    # 6. python -m eeg_leakguard --version returns 0 and version string
+    # --standardize flag and config key on audit-ood
+    rng = np.random.default_rng(13)
+    mix_npz = tmp_path / "ood_mix.npz"
+    np.savez(
+        mix_npz,
+        X_train=np.column_stack([rng.normal(0.0, 1e-6, 30), rng.normal(0.0, 1e2, 30)]),
+        X_id_test=np.column_stack([rng.normal(0.0, 1e-6, 20), rng.normal(0.0, 1e2, 20)]),
+        X_ood_test=np.column_stack([rng.normal(5e-6, 1e-6, 20), rng.normal(0.0, 1e2, 20)]),
+    )
+    rc_std = cli.main(
+        ["audit-ood", "--input", str(mix_npz), "--method", "mahalanobis", "--standardize"]
+    )
+    assert rc_std == int(ExitCode.OK)
+    rep_std = AuditReport.from_json(capsys.readouterr().out)
+    assert rep_std.ood is not None
+    assert rep_std.ood.summary["standardize"] is True
+    assert not any(f.code == "OOD_FEATURE_SCALE_DISPARITY" for f in rep_std.ood.findings)
+
+    std_cfg = tmp_path / "ood_std.json"
+    std_cfg.write_text(
+        json.dumps({"ood": {"input": mix_npz.name, "method": "mahalanobis", "standardize": True}}),
+        encoding="utf-8",
+    )
+    rc_std_cfg = cli.main(["audit-all", "--config", str(std_cfg)])
+    assert rc_std_cfg == int(ExitCode.OK)
+    rep_std_cfg = AuditReport.from_json(capsys.readouterr().out)
+    assert rep_std_cfg.ood is not None
+    assert rep_std_cfg.ood.summary["standardize"] is True
+
     src_dir = str(Path(eeg_leakguard.__file__).resolve().parents[1])
     env = dict(os.environ)
     env["PYTHONPATH"] = src_dir
@@ -516,16 +651,8 @@ def test_cli_tsv_strict_bool_argparse_exit4_formats_and_main(
     assert proc.stdout.strip() == f"eeg-leakguard {PACKAGE_VERSION}"
 
 
-# ---------------------------------------------------------------------------
-# 7. Precision and CLI summary regressions
-# ---------------------------------------------------------------------------
-
-
 def test_format_summary_reports_untruncated_gap_total_and_real_schema_id() -> None:
     """format_summary uses summary.total_temporal_gap_violations (>100) + real schema $id."""
-    from eeg_leakguard.schema import get_audit_report_json_schema
-
-    # 30 train/test samples all within 10 s -> 15 * 15 = 225 violations (> 100 cap)
     ts = np.arange(30, dtype=np.float64) * 0.1
     splits = np.array(["train", "test"] * 15)
     sp = audit_splits(splits=splits, timestamps=ts, min_temporal_gap=10.0)
@@ -547,10 +674,12 @@ def test_format_summary_reports_untruncated_gap_total_and_real_schema_id() -> No
 def test_cli_val_subjects_leakage_and_temporal_group_col(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """CLI forwards val_subjects (exit 2 on leak) and wires --temporal-group-col."""
+    """CLI forwards val_subjects (bundled or --val-subjects file) and --temporal-group-col."""
     rng = np.random.default_rng(7)
     test_npz = tmp_path / "cal_test.npz"
     val_npz = tmp_path / "cal_val.npz"
+    val_no_subj = tmp_path / "cal_val_nosubj.npz"
+    val_subj_csv = tmp_path / "val_subj.csv"
     np.savez(
         test_npz,
         y_true=rng.integers(0, 2, size=10),
@@ -569,7 +698,40 @@ def test_cli_val_subjects_leakage_and_temporal_group_col(
     codes = {f["code"] for f in out["calibration"]["findings"]}
     assert "CALIBRATION_VAL_TEST_SUBJECT_LEAKAGE" in codes
 
-    # --temporal-group-col splits two recordings apart so min_temporal_gap passes
+    # Separate --val-subjects CSV file overrides subjects on --val-input
+    np.savez(
+        val_no_subj,
+        y_true=rng.integers(0, 2, size=10),
+        logits=rng.normal(0.0, 1.0, size=(10, 2)),
+    )
+    val_subj_csv.write_text(
+        "subject\n" + "\n".join(["s1"] * 5 + ["s9"] * 5) + "\n", encoding="utf-8"
+    )
+    rc_flag = cli.main(
+        [
+            "audit-calibration",
+            "--input",
+            str(test_npz),
+            "--val-input",
+            str(val_no_subj),
+            "--val-subjects",
+            str(val_subj_csv),
+        ]
+    )
+    out_flag = json.loads(capsys.readouterr().out)
+    assert rc_flag == int(ExitCode.LEAKAGE_DETECTED)
+    assert any(
+        f["code"] == "CALIBRATION_VAL_TEST_SUBJECT_LEAKAGE"
+        for f in out_flag["calibration"]["findings"]
+    )
+
+    # --val-subjects without --val-input returns exit 4
+    rc_missing = cli.main(
+        ["audit-calibration", "--input", str(test_npz), "--val-subjects", str(val_subj_csv)]
+    )
+    assert rc_missing == int(ExitCode.INPUT_VALIDATION_ERROR)
+    capsys.readouterr()
+
     meta_csv = tmp_path / "splits_tgrp.csv"
     meta_csv.write_text(
         "split,subject,timestamp,tgrp\n"
@@ -591,7 +753,6 @@ def test_cli_val_subjects_leakage_and_temporal_group_col(
     assert rc_grp == int(ExitCode.OK)
     capsys.readouterr()
 
-    # Config with temporal_group_keys + causal_split_order
     cfg_json = tmp_path / "cfg.json"
     rev_csv = tmp_path / "rev.csv"
     rev_csv.write_text(
@@ -619,8 +780,7 @@ def test_cli_val_subjects_leakage_and_temporal_group_col(
 
 
 def test_unified_gap_tolerance_unix_epoch_and_subnormal_ties() -> None:
-    """Relative FP tolerance handles 0.1/0.3, Unix epoch 1.7e9, and exact subnormal ties."""
-    # 1. Classic [0.1, 0.3] with gap=0.2
+    """ULP-based FP tolerance handles 0.1/0.3, Unix epoch 1.7e9 ms violations, and ties."""
     sp_01 = audit_splits(
         splits=["train", "test"], timestamps=[0.1, 0.3], min_temporal_gap=0.2
     )
@@ -631,12 +791,23 @@ def test_unified_gap_tolerance_unix_epoch_and_subnormal_ties() -> None:
     )
     assert ov_01.guard_band_violations == 0
 
-    # 2. Large Unix-epoch timestamps [1.7e9, 1.7e9 + 0.1]
+    # Unix-epoch timestamps [1.7e9, 1.7e9 + 0.1] pass at threshold 0.1
     t0 = 1.7e9
     sp_ep = audit_splits(
         splits=["train", "test"], timestamps=[t0, t0 + 0.1], min_temporal_gap=0.1
     )
     assert sp_ep.summary["total_temporal_gap_violations"] == 0
+
+    # Unix-epoch exact boundary 2.0 ms passes within 4*ulp (~0.95 us), while 0.5 ms < 2.0 ms fails
+    sp_ep_ok = audit_splits(
+        splits=["train", "test"], timestamps=[t0, t0 + 0.002], min_temporal_gap=0.002
+    )
+    assert sp_ep_ok.summary["total_temporal_gap_violations"] == 0
+
+    sp_ep_bad = audit_splits(
+        splits=["train", "test"], timestamps=[t0, t0 + 0.0005], min_temporal_gap=0.002
+    )
+    assert sp_ep_bad.summary["total_temporal_gap_violations"] == 1
 
     ov_ep = audit_window_overlap(
         starts=[t0 - 1.0, t0 + 0.1],
@@ -646,7 +817,14 @@ def test_unified_gap_tolerance_unix_epoch_and_subnormal_ties() -> None:
     )
     assert ov_ep.guard_band_violations == 0
 
-    # 3. Subnormal exact tie (gap == 0.0) MUST still be flagged even at t = 1.0
+    ov_ep_bad = audit_window_overlap(
+        starts=[t0 - 1.0, t0 + 0.0005],
+        ends=[t0, t0 + 1.0],
+        splits=["train", "test"],
+        guard_band=0.002,
+    )
+    assert ov_ep_bad.guard_band_violations == 1
+
     sub_gap = 2.2250738585072014e-308
     sp_tie = audit_splits(
         splits=["train", "test"], timestamps=[1.0, 1.0], min_temporal_gap=sub_gap
@@ -658,7 +836,6 @@ def test_unified_gap_tolerance_unix_epoch_and_subnormal_ties() -> None:
     )
     assert ov_tie.guard_band_violations == 1
 
-    # 4. any_leakage_detected & any_overlap_detected reflect causal order violation
     sp_causal = audit_splits(
         splits=["test", "train"], timestamps=[0.0, 10.0], require_causal_order=True
     )
@@ -689,7 +866,6 @@ def test_ood_1nn_exact_match_standardize_disparity_and_cov_overflow() -> None:
     X_tr = rng.normal(0.0, 1.0, size=(30, 6))
     X_ood = rng.normal(6.0, 1.0, size=(20, 6))
 
-    # 1. Exact train-test leakage caught on BOTH knn(k=10) and mahalanobis
     res_knn10 = audit_ood(
         method="knn", X_train=X_tr, X_id_test=X_tr[:15].copy(), X_ood_test=X_ood, k=10
     )
@@ -700,14 +876,12 @@ def test_ood_1nn_exact_match_standardize_disparity_and_cov_overflow() -> None:
     )
     assert any(f.code == "OOD_TRAIN_TEST_EXACT_MATCH" for f in res_maha_dup.findings)
 
-    # 2. Mixed-unit features emit OOD_FEATURE_SCALE_DISPARITY when standardize=False
     X_mix_tr = np.column_stack(
         [rng.normal(0.0, 1e-6, size=40), rng.normal(0.0, 1e2, size=40)]
     )
     X_mix_id = np.column_stack(
         [rng.normal(0.0, 1e-6, size=30), rng.normal(0.0, 1e2, size=30)]
     )
-    # OOD shifted only on the Volt-scale feature (5 stds)
     X_mix_ood = np.column_stack(
         [rng.normal(5e-6, 1e-6, size=30), rng.normal(0.0, 1e2, size=30)]
     )
@@ -730,7 +904,6 @@ def test_ood_1nn_exact_match_standardize_disparity_and_cov_overflow() -> None:
     assert not any(f.code == "OOD_FEATURE_SCALE_DISPARITY" for f in res_std.findings)
     assert res_std.auroc == pytest.approx(1.0, abs=1e-2)
 
-    # 3. Extreme scale >= 1e150 stores covariance_=None with warning while score() is exact
     ref = MahalanobisScorer(covariance_method="ledoit_wolf").fit(X_tr)
     big = MahalanobisScorer(covariance_method="ledoit_wolf").fit(X_tr * 1e160)
     assert big.covariance_ is None
@@ -739,14 +912,13 @@ def test_ood_1nn_exact_match_standardize_disparity_and_cov_overflow() -> None:
 
 
 def test_calibration_val_subjects_validation_and_probs_logits_mismatch() -> None:
-    """Reject bad val_subjects combos and warn when probs and logits disagree."""
+    """Reject bad val_subjects combos, float32(nan) subjects, and warn on probs/logits mismatch."""
     rng = np.random.default_rng(31)
     logits = rng.normal(0.0, 2.0, size=(12, 3))
     y = rng.integers(0, 3, size=12)
     probs_ok = np.exp(logits - logits.max(axis=1, keepdims=True))
     probs_ok /= probs_ok.sum(axis=1, keepdims=True)
 
-    # 1. Empty val_subjects=[] with val_logits rejected
     with pytest.raises(ValueError, match="length"):
         audit_calibration(
             y,
@@ -756,11 +928,23 @@ def test_calibration_val_subjects_validation_and_probs_logits_mismatch() -> None
             val_subjects=[],
         )
 
-    # 2. val_subjects without val_logits rejected
     with pytest.raises(ValueError, match="val_logits"):
         audit_calibration(y, logits=logits, val_subjects=["s1"] * 12)
 
-    # 3. Consistent probs + logits agree exactly on NLL via log_softmax
+    with pytest.raises(ValueError, match="NaN or Inf"):
+        audit_calibration(
+            y,
+            logits=logits,
+            subjects=np.array([np.float32("nan")] + ["s1"] * 11, dtype=object),
+        )
+
+    with pytest.raises(ValueError, match="NaN or Inf"):
+        audit_calibration(
+            y,
+            logits=logits,
+            subjects=np.array([np.float32("nan")] * 12, dtype=np.float32),
+        )
+
     res_ok = audit_calibration(
         y, probs=probs_ok, logits=logits, val_logits=logits, val_y_true=y
     )
@@ -768,7 +952,6 @@ def test_calibration_val_subjects_validation_and_probs_logits_mismatch() -> None
     assert res_ok.temperature_scaling is not None
     assert res_ok.nll == pytest.approx(res_ok.temperature_scaling.test_nll_before, abs=1e-12)
 
-    # 4. Inconsistent probs + logits emit CALIBRATION_PROBS_LOGITS_MISMATCH WARNING
     probs_bad = np.full_like(probs_ok, 1.0 / 3.0)
     res_bad = audit_calibration(
         y, probs=probs_bad, logits=logits, val_logits=logits, val_y_true=y
@@ -777,3 +960,161 @@ def test_calibration_val_subjects_validation_and_probs_logits_mismatch() -> None
     assert len(mismatch) == 1
     assert mismatch[0].severity == Severity.WARNING
 
+
+def test_ood_knn_standardize_small_id_tpr_and_ridge_extreme_scales() -> None:
+    """kNN honors standardize=True; n_id<20 flags degenerate TPR; ridge safe at 1e153/1e308."""
+    import warnings
+
+    rng = np.random.default_rng(123)
+    # 1. kNN standardize=True recovers signal on mixed-scale features + zero-var column
+    X_tr = np.column_stack(
+        [rng.normal(0.0, 1e-6, 40), rng.normal(0.0, 1e2, 40), np.full(40, 3.0)]
+    )
+    X_id = np.column_stack(
+        [rng.normal(0.0, 1e-6, 25), rng.normal(0.0, 1e2, 25), np.full(25, 3.0)]
+    )
+    X_ood = np.column_stack(
+        [rng.normal(5e-6, 1e-6, 25), rng.normal(0.0, 1e2, 25), np.full(25, 3.0)]
+    )
+    res_raw = audit_ood(
+        method="knn",
+        X_train=X_tr,
+        X_id_test=X_id,
+        X_ood_test=X_ood,
+        k=5,
+        knn_normalize=False,
+        standardize=False,
+    )
+    res_std = audit_ood(
+        method="knn",
+        X_train=X_tr,
+        X_id_test=X_id,
+        X_ood_test=X_ood,
+        k=5,
+        knn_normalize=False,
+        standardize=True,
+    )
+    assert res_raw.summary["standardize"] is False
+    assert res_std.summary["standardize"] is True
+    assert res_std.auroc is not None and res_raw.auroc is not None
+    assert res_std.auroc > 0.99
+    assert res_std.auroc > res_raw.auroc + 0.3
+
+    # 2. Small n_id_test (< 20) triggers OOD_SMALL_ID_TPR_DEGENERATE (INFO); n_id=20 does not
+    res_small = audit_ood(
+        method="knn",
+        X_train=X_tr,
+        X_id_test=X_id[:10],
+        X_ood_test=X_ood[:10],
+        k=5,
+        standardize=True,
+    )
+    assert res_small.summary["effective_tpr_at_threshold"] == pytest.approx(1.0)
+    deg = [f for f in res_small.findings if f.code == "OOD_SMALL_ID_TPR_DEGENERATE"]
+    assert len(deg) == 1
+    assert deg[0].severity == Severity.INFO
+    assert deg[0].category == "info"
+
+    res_n20 = audit_ood(
+        method="knn",
+        X_train=X_tr,
+        X_id_test=X_id[:20],
+        X_ood_test=X_ood[:20],
+        k=5,
+        standardize=True,
+    )
+    assert res_n20.summary["effective_tpr_at_threshold"] == pytest.approx(0.95)
+    assert not any(f.code == "OOD_SMALL_ID_TPR_DEGENERATE" for f in res_n20.findings)
+
+    # 3. Ridge at 1e153 (rank-deficient p > n) and asymmetric 1e308 without overflow warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        X_tr_wide = rng.normal(0.0, 1.0, size=(12, 20)) * 1e153
+        s_153 = MahalanobisScorer(covariance_method="ridge", ridge_eps=1e-4).fit(X_tr_wide)
+        out_153 = s_153.score(rng.normal(0.0, 1.0, size=(6, 20)) * 1e153)
+        assert np.all(np.isfinite(out_153))
+        if s_153._eigh_inv_vals is not None:
+            assert np.all(np.isfinite(s_153._eigh_inv_vals))
+
+        X_tr_asym = 1e308 + rng.uniform(0.0, 1e307, size=(20, 6))
+        X_id_asym = 1e308 + rng.uniform(0.0, 1e307, size=(10, 6))
+        X_ood_asym = 1e308 + rng.uniform(2e307, 4e307, size=(10, 6))
+        s_308 = MahalanobisScorer(covariance_method="ridge", ridge_eps=1e-4).fit(X_tr_asym)
+        out_id_308 = s_308.score(X_id_asym)
+        out_ood_308 = s_308.score(X_ood_asym)
+        assert np.all(np.isfinite(out_id_308))
+        assert np.all(np.isfinite(out_ood_308))
+
+
+def test_calibration_negative_cox_max_ece_subject_after_and_bound_hit() -> None:
+    """Negative Cox slope, single-class max_ece exemption, post-T* summary, and bound hit."""
+    rng = np.random.default_rng(321)
+    # 1. Inverted-sign single-label subjects yield negative Cox slope (< 0)
+    subj_y = np.array([0] * 10 + [1] * 10, dtype=np.int64)
+    subjects = np.repeat([f"s-{i:02d}" for i in range(20)], 8)
+    y = np.repeat(subj_y, 8)
+    inv_logits = np.where(y[:, None] == 1, np.array([2.0, -2.0]), np.array([-2.0, 2.0]))
+    inv_logits = inv_logits + rng.normal(0.0, 0.4, size=(160, 2))
+    slc_inv = compute_subject_level_calibration(inv_logits, y, subjects)
+    assert slc_inv["calibration_slope"] is not None
+    assert slc_inv["calibration_slope"] < 0.0
+
+    # 2. single_class_dominant suppresses subject_macro_ece failure under max_ece
+    # Two opposing single-label subjects cancel in pooled bin 0.6 (pooled=0.10, macro=0.50).
+    probs_cancel = np.tile([0.6, 0.4], (20, 1))
+    y_cancel = np.array([0] * 10 + [1] * 10, dtype=np.int64)
+    subj_cancel = np.array(["sA"] * 10 + ["sB"] * 10)
+    res_exempt = audit_calibration(
+        y_cancel, probs=probs_cancel, subjects=subj_cancel, n_bins=10, max_ece=0.20
+    )
+    assert res_exempt.pooled_ece == pytest.approx(0.10, abs=1e-12)
+    assert res_exempt.subject_macro_ece == pytest.approx(0.50, abs=1e-12)
+    assert not any(f.code == "CALIBRATION_ECE_THRESHOLD_EXCEEDED" for f in res_exempt.findings)
+
+    # 3. Mixed single-class-dominant (2/3 single-class) populates subset subject_level_summary
+    probs_mix = np.vstack([probs_cancel, np.tile([0.8, 0.2], (10, 1))])
+    y_mix = np.concatenate([y_cancel, np.array([0] * 8 + [1] * 2, dtype=np.int64)])
+    subj_mix = np.concatenate([subj_cancel, np.array(["sC"] * 10)])
+    res_mix = audit_calibration(y_mix, probs=probs_mix, subjects=subj_mix, n_bins=10)
+    assert res_mix.summary["divergence_suppressed_single_class"] is True
+    assert res_mix.subject_level_summary is not None
+    assert res_mix.subject_level_summary["n_subjects"] == 2
+    assert res_mix.subject_level_summary["subset"] == "single_class_evaluated_only"
+
+    # 4. test_subject_level_after populated + roundtrips; T* bound hit emits INFO
+    val_noise = rng.normal(0.0, 4.0, size=(60, 2))
+    val_y = np.array([0, 1] * 30, dtype=np.int64)
+    res_ts = audit_calibration(
+        y,
+        logits=inv_logits,
+        subjects=subjects,
+        val_logits=val_noise,
+        val_y_true=val_y,
+        n_bins=10,
+    )
+    assert res_ts.temperature_scaling is not None
+    assert res_ts.temperature_scaling.test_subject_level_after is not None
+    assert res_ts.temperature_scaling.test_subject_level_after["n_subjects"] == 20
+    bound_hits = [f for f in res_ts.findings if f.code == "CALIBRATION_TEMPERATURE_BOUND_HIT"]
+    assert len(bound_hits) == 1
+    assert bound_hits[0].severity == Severity.INFO
+    assert bound_hits[0].details["bound"] == "max_temperature"
+
+    rebuilt = AuditReport.from_json(AuditReport(calibration=res_ts).finalize().to_json())
+    assert rebuilt.calibration is not None
+    assert rebuilt.calibration.temperature_scaling is not None
+    assert (
+        rebuilt.calibration.temperature_scaling.test_subject_level_after
+        == res_ts.temperature_scaling.test_subject_level_after
+    )
+
+    # Lower-bound hit on tiny separable validation logits (strictly decreasing NLL to T=1e-3)
+    sep_logits = np.array([[0.005, -0.005], [-0.005, 0.005]] * 10, dtype=np.float64)
+    sep_y = np.array([0, 1] * 10, dtype=np.int64)
+    res_lo = audit_calibration(
+        sep_y, logits=sep_logits, val_logits=sep_logits, val_y_true=sep_y, n_bins=5
+    )
+    lo_hits = [f for f in res_lo.findings if f.code == "CALIBRATION_TEMPERATURE_BOUND_HIT"]
+    assert len(lo_hits) == 1
+    assert lo_hits[0].severity == Severity.INFO
+    assert lo_hits[0].details["bound"] == "min_temperature"

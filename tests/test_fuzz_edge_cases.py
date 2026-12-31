@@ -306,7 +306,7 @@ def test_fuzz_schema_audit_report_sanitizes_non_finite_to_rfc8259(
     f_detail: float,
     strict_finite: bool,
 ) -> None:
-    """AuditReport with arbitrary NaN/Inf floats serializes strictly to RFC-8259 JSON."""
+    """AuditReport with arbitrary NaN/Inf floats serializes strictly to valid JSON."""
     report = AuditReport(
         config={"raw_val": f_detail, "nested": [f_gap, {"x": f_ece}]},
         findings=[
@@ -416,7 +416,7 @@ def test_schema_edge_branches(tmp_path: Path) -> None:
     out_file = rep.write_json(tmp_path / "nested" / "r.json")
     assert AuditReport.read_json(out_file).status == AuditStatus.PASS
 
-    with pytest.raises(ValueError, match="Non-RFC-8259"):
+    with pytest.raises(ValueError, match="Non-standard"):
         AuditReport.from_json('{"a": NaN}')
     with pytest.raises(ValueError, match="expected a mapping"):
         Finding.from_dict([])  # type: ignore[arg-type]

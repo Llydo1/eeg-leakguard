@@ -67,7 +67,7 @@ def _ok_ood_result(method: str = "mahalanobis") -> OODAuditResult:
 
 
 def _parse_strict_report(raw_json: str) -> AuditReport:
-    """Ensure CLI output is strict RFC-8259 JSON and round-trips through AuditReport."""
+    """Ensure CLI output is strict JSON and round-trips through AuditReport."""
     assert "NaN" not in raw_json
     assert "Infinity" not in raw_json
     return AuditReport.from_json(raw_json)
@@ -705,7 +705,7 @@ def test_cli_validation_errors_and_runtime_error_emit_structured_json(
     )
     capsys.readouterr()
 
-    # 4. Non-RFC-8259 JSON with bare NaN -> 4
+    # 4. Non-standard JSON with bare NaN -> 4
     nan_json = tmp_path / "bad_nan.json"
     nan_json.write_text('{"split": ["train", "test"], "timestamp": [1.0, NaN]}', encoding="utf-8")
     assert cli.main(["audit-splits", "--input", str(nan_json)]) == int(

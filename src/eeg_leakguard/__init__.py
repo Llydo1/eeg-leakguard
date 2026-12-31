@@ -17,6 +17,7 @@ from eeg_leakguard.calibration import (
     audit_calibration,
     compute_ece,
     compute_subject_ece,
+    compute_subject_level_calibration,
 )
 from eeg_leakguard.ood import (
     KNNScorer,
@@ -84,6 +85,7 @@ __all__ = [
     "audit_calibration",
     "compute_ece",
     "compute_subject_ece",
+    "compute_subject_level_calibration",
     "TemperatureScaler",
     "audit_ood",
     "compute_ood_metrics",

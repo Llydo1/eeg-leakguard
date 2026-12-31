@@ -764,8 +764,9 @@ def run_demo(
                 _summarize_ood(ood_msp, "MSP (3-class logits, no fit)"),
             ],
             "reference_openneuro_cc0_datasets": [
-                "ds003969 (doi:10.18112/openneuro.ds003969.v1.0.0)",
-                "ds004504 (doi:10.18112/openneuro.ds004504.v1.0.8)",
+                "ds003969 (https://doi.org/10.18112/openneuro.ds003969.v1.0.0)",
+                "ds004504 v1.0.9 (https://openneuro.org/datasets/ds004504/versions/1.0.9; "
+                "latest resolving DOI: 10.18112/openneuro.ds004504.v1.0.8)",
             ],
         },
         splits=naive_split_res,
@@ -774,7 +775,7 @@ def run_demo(
         ood=ood_maha,
     ).finalize()
 
-    # Keep the serialized sample report strictly RFC-8259 valid and verify round-trip.
+    # Keep the serialized sample report strictly valid JSON (no NaN/Inf) and verify round-trip.
     roundtrip = lg.AuditReport.from_json(report.to_json(indent=2, strict_finite=True))
     if roundtrip.exit_code != lg.ExitCode.LEAKAGE_DETECTED:
         raise RuntimeError(
@@ -889,7 +890,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--out",
         type=Path,
         default=None,
-        help="Optional output path for the pretty-printed RFC-8259 JSON AuditReport.",
+        help="Optional output path for the pretty-printed strict JSON AuditReport.",
     )
     parser.add_argument(
         "--summary-out",
